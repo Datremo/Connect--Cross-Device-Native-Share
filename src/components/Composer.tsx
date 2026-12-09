@@ -187,7 +187,7 @@ export function Composer() {
       aria-label="Text to send"
       className={cn(
         'min-w-0 flex-1 resize-none bg-transparent leading-[1.45] text-[#111A35] outline-none placeholder:text-[#7C87A1] disabled:cursor-not-allowed',
-        mobile ? 'max-h-33 min-h-12 px-0.5 py-3 text-[16px]' : 'max-h-45 min-h-[52px] px-1 py-3 text-[17.5px]',
+        mobile ? 'max-h-33 min-h-11 px-0.5 py-2.5 text-[16px]' : 'max-h-45 min-h-[52px] px-1 py-3 text-[17.5px]',
       )}
     />
   )
@@ -204,12 +204,12 @@ export function Composer() {
   /* ------------------------------------------------------------ phone: inline card */
   if (mobile) {
     return (
-      <section aria-label="Send to your devices" className="mb-5">
-        <div {...auraProps} className={cn('aura rounded-[26px] p-3 backdrop-blur-xl', panel)}>
+      <section aria-label="Send to your devices" className="mb-4">
+        <div {...auraProps} className={cn('aura rounded-[24px] p-2.5 backdrop-blur-xl', panel)}>
           <div className="flex rounded-[18px] bg-[#F7F9FF] px-3 ring-1 ring-[#E6ECF8] transition-[box-shadow,background-color] duration-200 focus-within:bg-white focus-within:ring-2 focus-within:ring-[#2878F0]/40">
             {textarea}
           </div>
-          <div className="mt-3 flex items-center gap-1.5">
+          <div className="mt-2.5 flex items-center gap-1.5">
             <Button
               onClick={() => void pasteAndSend()}
               disabled={disabled || reading || !clipSupported}
@@ -244,21 +244,21 @@ export function Composer() {
                 onClick={sendText}
                 disabled={!hasText || disabled}
                 aria-label="Send text"
-                className={cn('size-12 overflow-hidden rounded-full [&_svg]:size-[22px]!', gradientBtn, 'disabled:opacity-45 disabled:shadow-none')}
+                className={cn('size-11 overflow-hidden rounded-full [&_svg]:size-[21px]!', gradientBtn, 'disabled:opacity-45 disabled:shadow-none')}
               >
                 <SendGlyph launches={launches} />
               </Button>
             </motion.span>
           </div>
           {clipSupported && (
-            <div className="mt-3 flex items-center gap-3 border-t border-[#E6ECF8] pt-2">
+            <div className="mt-2 flex items-center gap-3 border-t border-[#E6ECF8] pt-1">
               <button
                 type="button"
                 role="switch"
                 aria-checked={auto}
                 onClick={() => void toggleAuto()}
                 disabled={disabled}
-                className="inline-flex h-11 items-center gap-2.5 rounded-full pr-1.5 pl-2 text-[14.5px] font-semibold text-[#111A35] outline-none transition-[background-color] active:bg-[#F2F5FD] focus-visible:ring-2 focus-visible:ring-[#2878F0] disabled:opacity-50"
+                className="inline-flex h-10 items-center gap-2.5 rounded-full pr-1.5 pl-2 text-[14px] font-semibold text-[#111A35] outline-none transition-[background-color] active:bg-[#F2F5FD] focus-visible:ring-2 focus-visible:ring-[#2878F0] disabled:opacity-50"
               >
                 <Sparkles size={17} aria-hidden className={auto ? 'text-[#7A6BFF]' : 'text-[#56627E]'} />
                 Auto-send

@@ -101,7 +101,7 @@ export function TopBar() {
 }
 
 const circleBtn =
-  'grid size-11 shrink-0 place-items-center rounded-full bg-white/90 text-[#111A35] shadow-[0_6px_16px_-10px_rgb(40_70_160/0.45),0_1px_2px_rgb(17_26_53/0.05)] ring-1 ring-[#DFE6F7] outline-none transition-[background-color,scale] duration-200 ease-spring active:scale-95 active:bg-[#EEF3FF] focus-visible:ring-2 focus-visible:ring-[#2878F0]'
+  'grid size-10 shrink-0 place-items-center rounded-full bg-white/90 text-[#111A35] shadow-[0_6px_16px_-10px_rgb(40_70_160/0.45),0_1px_2px_rgb(17_26_53/0.05)] ring-1 ring-[#DFE6F7] outline-none transition-[background-color,scale] duration-200 ease-spring active:scale-95 active:bg-[#EEF3FF] focus-visible:ring-2 focus-visible:ring-[#2878F0]'
 
 function MobileBar({ onMenu, onConfirm }: { onMenu: () => void; onConfirm: (c: Confirm) => void }) {
   const s = useSession()
@@ -116,10 +116,10 @@ function MobileBar({ onMenu, onConfirm }: { onMenu: () => void; onConfirm: (c: C
   }
 
   return (
-    <div className="px-3 pt-3 sm:px-4">
-      <div className="flex h-14 items-center gap-3 px-1">
-        <Logo className="size-11 rounded-[13px]" />
-        <span className="text-[25px] font-bold tracking-[-0.035em] text-[#111A35]" translate="no">
+    <div className="px-3 pt-2 sm:px-4">
+      <div className="flex h-12 items-center gap-2.5 px-1">
+        <Logo className="size-10 rounded-[12px]" />
+        <span className="text-[23px] font-bold tracking-[-0.035em] text-[#111A35]" translate="no">
           Connect
         </span>
         <button onClick={onMenu} aria-label="Session menu" className={cn(circleBtn, 'ml-auto')}>
@@ -127,20 +127,20 @@ function MobileBar({ onMenu, onConfirm }: { onMenu: () => void; onConfirm: (c: C
         </button>
       </div>
 
-      <div className="mt-3 flex items-center gap-2 rounded-[24px] bg-white/85 p-2.5 pr-3 shadow-[0_16px_40px_-28px_rgb(40_70_160/0.45),0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7] backdrop-blur-xl">
+      <div className="mt-2 flex items-center gap-2 rounded-[22px] bg-white/85 p-2 pr-2.5 shadow-[0_16px_40px_-28px_rgb(40_70_160/0.45),0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7] backdrop-blur-xl">
         <button
           onClick={share}
           className="flex min-w-0 flex-1 items-center gap-3 rounded-[18px] p-0.5 text-left outline-none transition-[background-color] active:bg-[#F2F5FD] focus-visible:ring-2 focus-visible:ring-[#2878F0]"
           aria-label={`Session ${s.room}, ${statusLine(s.status, remote)}. ${canShare ? 'Share join link' : 'Show QR code and link'}`}
         >
-          <span className="grid size-12 shrink-0 place-items-center rounded-full bg-[linear-gradient(180deg,#F3F6FF,#E3EBFF)] text-[#2878F0] shadow-[inset_0_1px_0_white] ring-1 ring-[#DCE5FA]">
-            <DeviceIcon device={self?.device ?? 'unknown'} mobile={self?.mobile ?? true} size={21} />
+          <span className="grid size-10 shrink-0 place-items-center rounded-full bg-[linear-gradient(180deg,#F3F6FF,#E3EBFF)] text-[#2878F0] shadow-[inset_0_1px_0_white] ring-1 ring-[#DCE5FA]">
+            <DeviceIcon device={self?.device ?? 'unknown'} mobile={self?.mobile ?? true} size={19} />
           </span>
           <span className="flex min-w-0 flex-col gap-0.5 leading-tight">
-            <span className="truncate text-[18px] font-bold tracking-[-0.02em] text-[#111A35]" translate="no">
+            <span className="truncate text-[17px] font-bold tracking-[-0.02em] text-[#111A35]" translate="no">
               {s.room}
             </span>
-            <span className="flex min-w-0 items-center gap-1.5 text-[13px] text-[#56627E]">
+            <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-[#56627E]">
               <StatusDot status={s.status} />
               {/* narrow phones keep the live state, which matters more than the label */}
               <span className="shrink-0 max-[400px]:hidden">P2P session</span>
@@ -154,12 +154,9 @@ function MobileBar({ onMenu, onConfirm }: { onMenu: () => void; onConfirm: (c: C
         <button onClick={ui.openPair} aria-label="Connect another device: show QR code" className={circleBtn}>
           <QrCode size={20} aria-hidden />
         </button>
-        <button
-          onClick={() => onConfirm('end')}
-          aria-label="End & Wipe for everyone"
-          className={cn(circleBtn, 'bg-[#FFEEF0] text-[#E84C5B] ring-[#E84C5B]/20 active:bg-[#FFE2E6]')}
-        >
-          <Power size={20} strokeWidth={2.3} aria-hidden />
+        {/* this device only; End & Wipe for everyone lives in the session menu */}
+        <button onClick={() => onConfirm('leave')} aria-label="Log out of this device" className={cn(circleBtn, 'text-[#E84C5B] active:bg-[#FFEEF0]')}>
+          <LogOut size={19} strokeWidth={2.2} aria-hidden className="translate-x-px" />
         </button>
       </div>
     </div>
@@ -236,7 +233,7 @@ function DesktopBar({ onConfirm }: { onConfirm: (c: Confirm) => void }) {
             <PreloadToggle />
             <Separator className="my-1" />
             <MenuRow icon={LogOut} onClick={() => onConfirm('leave')}>
-              Leave & wipe this device
+              Log out of this device
             </MenuRow>
             <Separator className="my-1" />
             <PersistenceNote />
@@ -275,7 +272,7 @@ function SessionMenuSheet({ open, onOpenChange, onConfirm }: { open: boolean; on
           </MenuRow>
           <PreloadToggle large />
           <MenuRow icon={LogOut} onClick={() => onConfirm('leave')} large>
-            Leave & wipe this device
+            Log out of this device
           </MenuRow>
         </div>
         <Button variant="destructive-soft" size="lg" className="w-full" onClick={() => onConfirm('end')}>
@@ -461,13 +458,13 @@ function ConfirmEnd({ kind, onClose, hasPeers }: { kind: Confirm; onClose: () =>
     <Sheet
       open={kind !== null}
       onOpenChange={(o) => !o && !busy && onClose()}
-      title={end ? 'End the session and wipe every device?' : 'Leave and wipe this device?'}
+      title={end ? 'End the session and wipe every device?' : 'Log out of this device?'}
       description={
         end
           ? hasPeers
             ? 'Every connected device immediately does all of this:'
             : 'This device immediately does all of this. Devices that are offline wipe when they next open this session.'
-          : 'This device disconnects and erases its copy. Your other devices stay connected and keep their items.'
+          : 'This device disconnects and erases its copy of the session. Your other devices stay connected and keep their items; rejoin any time with the same codes.'
       }
       size="md"
       footer={
@@ -477,7 +474,7 @@ function ConfirmEnd({ kind, onClose, hasPeers }: { kind: Confirm; onClose: () =>
           </Button>
           <Button variant="destructive" onClick={() => void run()} disabled={busy}>
             {end ? <Power aria-hidden /> : <LogOut aria-hidden />}
-            {busy ? 'Wiping…' : end ? 'End & Wipe for everyone' : 'Leave & wipe'}
+            {busy ? (end ? 'Wiping…' : 'Logging out…') : end ? 'End & Wipe for everyone' : 'Log out'}
           </Button>
         </>
       }

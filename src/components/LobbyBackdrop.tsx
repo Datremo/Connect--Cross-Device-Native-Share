@@ -13,7 +13,7 @@ import { cn } from './kit'
 /** Full-bleed pale blue / lavender backdrop behind the whole landing page; its waves drift slowly. */
 export function LobbyBackdrop() {
   return (
-    <div className="pointer-events-none absolute inset-0 overflow-hidden bg-[#F7F9FF]" aria-hidden>
+    <div className="pointer-events-none fixed inset-0 overflow-hidden bg-[#F7F9FF]" aria-hidden>
       <img
         src="/assets/hero-background.png"
         alt=""
@@ -103,14 +103,14 @@ export function HeroArt({ className }: { className?: string }) {
             ))}
         </svg>
         <Tag className="chip-bob top-[23%] left-[58%]" tone="secure">
-          <Lock aria-hidden className="size-[15px] sm:size-[17px]" strokeWidth={2.2} /> 256-bit E2E
+          <Lock aria-hidden className="size-[13px] sm:size-[17px]" strokeWidth={2.2} /> 256-bit E2E
         </Tag>
       </div>
-      <Tag className="chip-bob chip-bob-2 top-[89%] left-[36%]">
-        <Laptop aria-hidden className="size-[15px] text-[#2878F0] sm:size-[18px]" strokeWidth={1.9} /> Windows PC
+      <Tag className="chip-bob chip-bob-2 top-[89%] left-[36%] [@container(height<88px)]:hidden">
+        <Laptop aria-hidden className="size-[13px] text-[#2878F0] sm:size-[18px]" strokeWidth={1.9} /> Windows PC
       </Tag>
-      <Tag className="chip-bob chip-bob-3 top-[89%] left-[85%]">
-        <Smartphone aria-hidden className="size-[15px] text-[#2878F0] sm:size-[18px]" strokeWidth={1.9} /> Android
+      <Tag className="chip-bob chip-bob-3 top-[89%] left-[85%] [@container(height<88px)]:hidden">
+        <Smartphone aria-hidden className="size-[13px] text-[#2878F0] sm:size-[18px]" strokeWidth={1.9} /> Android
       </Tag>
     </div>
   )
@@ -119,8 +119,8 @@ function Tag({ className, tone, children }: { className?: string; tone?: 'secure
   return (
     <span
       className={cn(
-        'absolute inline-flex -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-semibold whitespace-nowrap sm:gap-2 sm:px-3.5 sm:text-[14.5px]',
-        'h-7 sm:h-[34px]',
+        'absolute inline-flex -translate-x-1/2 -translate-y-1/2 items-center gap-1 rounded-full px-2 text-[11px] font-semibold whitespace-nowrap sm:gap-2 sm:px-3.5 sm:text-[14.5px]',
+        'h-6 sm:h-[34px]',
         tone === 'secure'
           ? 'bg-[#E9FBF3]/95 text-[#0B8A5A] shadow-[0_6px_18px_-6px_rgb(22_184_121/0.45)] ring-1 ring-[#16B879]/25'
           : 'bg-white/90 text-[#111A35] shadow-[0_6px_18px_-8px_rgb(40_80_160/0.3)] ring-1 ring-[#DFE6F7]',

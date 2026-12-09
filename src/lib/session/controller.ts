@@ -12,6 +12,7 @@ import {
   isLiveSize,
 } from '../config'
 import { clearTabSession, normalizePasscode, normalizeRoom, saveTabSession, type Credentials } from '../p2p/credentials'
+import { forgetDevice, rememberDevice } from '../p2p/resume'
 import { detectDevice, loadNickname, saveNickname, type DeviceInfo } from '../p2p/device'
 import { isChunkRequest, isDigestRequest, parseCtl, type CtlMessage, type DeviceProfile } from '../p2p/protocol'
 import { safetyFingerprint, type Fingerprint } from '../p2p/fingerprint'
@@ -367,6 +368,7 @@ export class SessionController extends Emitter {
 
     this.scheduleSave()
     saveTabSession({ room: this.room, key: this.passcode })
+    void rememberDevice({ room: this.room, key: this.passcode })
 
     window.addEventListener('online', this.onOnline)
     window.addEventListener('offline', this.onOffline)
@@ -447,7 +449,10 @@ export class SessionController extends Emitter {
   private onOffline = () => this.changed()
 
   private onVisibility = () => {
-    if (document.visibilityState !== 'visible' || this.disposed) return
+    if (this.disposed) return
+    // the installed app's 24 h "stay signed in" window counts from last use
+    if (document.visibilityState === 'hidden') void rememberDevice({ room: this.room, key: this.passcode })
+    if (document.visibilityState !== 'visible') return
     // Android drops data channels while backgrounded: check shortly after resuming
     setTimeout(() => {
       if (!this.disposed && this.hadPeers && this.peers.size === 0) void this.reconnect()
@@ -1284,6 +1289,7 @@ export class SessionController extends Emitter {
     await this.endedWrites
     if (by !== null) for (const e of epochs) await SessionCache.recordEnded(this.tag, e).catch(() => undefined)
     clearTabSession()
+    await forgetDevice()
     await clearUserIdentity(APP_ID).catch(() => undefined)
     this.epoch = null
     this.aliases.clear()

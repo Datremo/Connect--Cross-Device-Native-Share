@@ -27,6 +27,18 @@ export default defineConfig(({ mode }) => {
         orientation: 'any',
         start_url: '/',
         scope: '/',
+        // Android share sheet: "Share → Connect" (answered by public/share-sw.js, no server)
+        share_target: {
+          action: '/share-target',
+          method: 'POST',
+          enctype: 'multipart/form-data',
+          params: {
+            title: 'title',
+            text: 'text',
+            url: 'url',
+            files: [{ name: 'files', accept: ['*/*', 'image/*', 'video/*', 'audio/*', 'text/*', 'application/*'] }],
+          },
+        },
         icons: [
           { src: 'pwa-192.png', sizes: '192x192', type: 'image/png' },
           { src: 'pwa-512.png', sizes: '512x512', type: 'image/png' },
@@ -38,9 +50,9 @@ export default defineConfig(({ mode }) => {
         globPatterns: ['**/*.{js,css,html,svg,png,woff2,webmanifest}'],
         navigateFallback: '/index.html',
         // streamed downloads of large received files are answered by stream-sw.js, never the shell
-        navigateFallbackDenylist: [/^\/__connect-dl\//],
-        // registers its fetch handler before Workbox's: streams only, nothing cached
-        importScripts: ['stream-sw.js'],
+        navigateFallbackDenylist: [/^\/__connect-dl\//, /^\/share-target/],
+        // both register fetch handlers before Workbox's: streams and the share sheet, nothing cached
+        importScripts: ['stream-sw.js', 'share-sw.js'],
         runtimeCaching: [],
         cleanupOutdatedCaches: true,
         maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,

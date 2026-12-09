@@ -12,6 +12,7 @@ import {
   RotateCw,
   ScanLine,
   ShieldAlert,
+  Share2,
   ShieldCheck,
   Trash2,
   Users,
@@ -33,6 +34,7 @@ import {
 } from '../lib/p2p/credentials'
 import { wipeAllLocalData } from '../lib/storage/sessionCache'
 import { writeText } from '../lib/transfers/clipboard'
+import { sharedCount, type SharedPayload } from '../lib/transfers/shareTarget'
 import type { StartError } from '../App'
 import { Button } from './ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
@@ -54,6 +56,8 @@ interface Props {
   error: StartError | null
   fatal: string | null
   prefill: Credentials | null
+  /** items shared from another app, waiting for a session */
+  shared: SharedPayload | null
   onStart: (intent: JoinIntent) => void
   onDiscardAndStart: (intent: JoinIntent) => void
   onDismissError: () => void
@@ -61,7 +65,7 @@ interface Props {
 
 const coarse = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches
 
-export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart, onDismissError }: Props) {
+export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardAndStart, onDismissError }: Props) {
   const [tab, setTab] = useState<'start' | 'join'>(prefill ? 'join' : 'start')
   const [newRoom, setNewRoom] = useState(generateRoomCode)
   const [newKey, setNewKey] = useState(generatePasscode)
@@ -156,12 +160,12 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
 
 
   return (
-    <div className="relative flex min-h-dvh flex-col overflow-x-hidden text-[#111A35]">
+    <div className="relative flex h-dvh flex-col overflow-x-hidden overflow-y-auto overscroll-none text-[#111A35]">
       <LobbyBackdrop />
 
       {/* ------------------------------ header: brand + trust, nothing else ------------------------------ */}
       <header className="relative z-10 pt-[env(safe-area-inset-top)] lg:rounded-b-[24px] lg:border-b lg:border-[#DFE6F7]/80 lg:bg-white/75 lg:shadow-[0_10px_30px_-22px_rgb(40_80_160/0.35)] lg:backdrop-blur-xl">
-        <div className="mx-auto flex h-16 w-full max-w-[1296px] items-center justify-between gap-4 px-5 pt-2 sm:px-8 lg:h-[74px] lg:pt-0">
+        <div className="mx-auto flex h-[52px] w-full max-w-[1296px] items-center justify-between gap-4 px-5 pt-1 sm:h-16 sm:px-8 sm:pt-2 lg:h-[74px] lg:pt-0">
           <div className="flex items-center gap-3">
             <img
               src="/assets/connect-logo.png"
@@ -169,37 +173,37 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
               width={42}
               height={42}
               decoding="async"
-              className="size-10 rounded-[12px] drop-shadow-[0_6px_12px_rgb(40_120_240/0.3)] lg:size-[42px]"
+              className="size-9 rounded-[11px] drop-shadow-[0_6px_12px_rgb(40_120_240/0.3)] sm:size-10 sm:rounded-[12px] lg:size-[42px]"
             />
-            <span className="text-[26px] font-bold tracking-[-0.035em] lg:text-[28px]" translate="no">
+            <span className="text-[22px] font-bold tracking-[-0.035em] sm:text-[26px] lg:text-[28px]" translate="no">
               Connect
             </span>
           </div>
           <TrustPills className="hidden md:flex" />
         </div>
-        <TrustPills compact className="flex flex-nowrap justify-between px-4 pt-2 pb-1 sm:justify-start md:hidden" />
+        <TrustPills compact className="flex flex-nowrap justify-between px-5 pt-0.5 sm:justify-start sm:px-4 md:hidden" />
       </header>
 
       {/* ------------------------------ hero ------------------------------ */}
-      <main className="relative z-[1] mx-auto grid w-full max-w-[1296px] grid-cols-1 px-5 pt-5 sm:px-8 sm:pt-8 lg:grid-cols-[minmax(0,1fr)_420px] lg:grid-rows-[auto_1fr] lg:gap-x-12 lg:pt-11 xl:grid-cols-[minmax(0,1fr)_484px] xl:gap-x-16">
+      <main className="relative z-[1] mx-auto flex w-full max-w-[1296px] flex-1 flex-col px-5 pt-3 sm:px-8 sm:pt-6 lg:grid lg:grid-cols-[minmax(0,1fr)_420px] lg:grid-rows-[auto_minmax(0,1fr)] lg:gap-x-12 lg:pt-9 lg:[@media(max-height:760px)]:pt-4 xl:grid-cols-[minmax(0,1fr)_484px] xl:gap-x-16">
         <motion.div {...rise(reduced, 0)} className="text-left lg:col-start-1 lg:row-start-1">
-          <p className="inline-flex h-[34px] items-center gap-2 rounded-full bg-[#EEF3FF]/90 px-3.5 text-[13.5px] font-medium ring-1 ring-[#DCE5FA] sm:text-[14.5px]">
-            <Zap aria-hidden size={16} className="fill-[#2878F0] text-[#2878F0]" />
+          <p className="inline-flex h-7 items-center gap-1.5 rounded-full max-lg:[@media(max-height:760px)]:hidden bg-[#EEF3FF]/90 px-3 text-[12px] font-medium ring-1 ring-[#DCE5FA] sm:h-[34px] sm:gap-2 sm:px-3.5 sm:text-[14.5px]">
+            <Zap aria-hidden className="size-3.5 fill-[#2878F0] text-[#2878F0] sm:size-4" />
             Instant <Dot /> Private <Dot /> Peer-to-Peer
           </p>
-          <h1 className="mt-4 text-[42px] leading-[1.0] font-bold tracking-[-0.045em] text-balance sm:text-[54px] lg:mt-6 lg:text-[48px] xl:text-[66px] xl:leading-[0.98]">
+          <h1 className="mt-2.5 text-[32px] leading-[1.04] font-bold tracking-[-0.045em] text-balance sm:text-[54px] lg:mt-6 lg:text-[48px] xl:text-[66px] xl:leading-[0.98]">
             Move{' '}
             <span className="bg-[linear-gradient(90deg,#1E88F5_0%,#2878F0_38%,#7896FF_72%,#875BFF_100%)] box-decoration-clone bg-clip-text pb-[0.08em] text-transparent">
               anything
             </span>
-            <br className="hidden sm:block" /> between your devices
+            <br /> between your devices
           </h1>
-          <p className="mt-3.5 max-w-[560px] text-[16.5px] leading-[1.45] text-pretty text-[#56627E] sm:text-[18px] lg:mt-5 xl:text-[19.5px]">
+          <p className="mt-1.5 max-w-[560px] text-[13.5px] leading-[1.42] max-lg:[@media(max-height:700px)]:hidden text-pretty text-[#56627E] sm:mt-3.5 sm:text-[18px] lg:mt-5 xl:text-[19.5px]">
             Transfer files, photos, folders and clipboard in real time — instantly, privately and without the cloud.
           </p>
         </motion.div>
 
-        <motion.div {...rise(reduced, 0.08)} className="mx-auto mt-7 w-full max-w-[484px] max-lg:order-3 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:mt-[42px] lg:max-w-none lg:self-start">
+        <motion.div {...rise(reduced, 0.08)} className="mx-auto mt-2 w-full max-w-[484px] shrink-0 max-lg:order-3 sm:mt-5 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:mt-[42px] lg:[@media(max-height:760px)]:mt-3 lg:max-w-none lg:self-start">
           {fatal && (
             <div role="alert" className="mb-4 flex items-start gap-3 rounded-[18px] bg-caution-tint p-4 text-[14px] ring-1 ring-caution/20">
               <ShieldAlert size={18} className="mt-0.5 shrink-0 text-caution" aria-hidden />
@@ -207,29 +211,35 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
             </div>
           )}
 
+          {sharedCount(shared) > 0 && (
+            <p role="status" className="mb-2 flex items-center gap-2.5 rounded-[16px] bg-[#EEF3FF]/95 px-3.5 py-2 text-[13.5px] font-medium text-[#1F63D6] ring-1 ring-[#DCE5FA]">
+              <Share2 aria-hidden className="size-4 shrink-0" />
+              {sharedCount(shared) === 1 ? '1 shared item' : `${sharedCount(shared)} shared items`} will be sent as soon as you start or join a session.
+            </p>
+          )}
           <section
-            className="rounded-[28px] bg-white/85 p-4 shadow-[0_34px_80px_-36px_rgb(40_70_160/0.4),0_2px_6px_rgb(17_26_53/0.04),inset_0_1px_0_white] ring-1 ring-[#DFE6F7] backdrop-blur-xl sm:p-6 xl:p-[30px]"
+            className="rounded-[24px] bg-white/85 p-3 shadow-[0_34px_80px_-36px_rgb(40_70_160/0.4),0_2px_6px_rgb(17_26_53/0.04),inset_0_1px_0_white] ring-1 ring-[#DFE6F7] backdrop-blur-xl sm:rounded-[28px] sm:p-6 xl:p-[30px]"
             aria-label="Create or join a session"
           >
             <Tabs value={tab} onValueChange={(v) => setTab(v as 'start' | 'join')} className="gap-0">
-              <TabsList aria-label="Choose how to begin" className="h-[52px] rounded-[17px] bg-[#F1F4FC] p-1 ring-1 ring-[#E6ECF8]">
+              <TabsList aria-label="Choose how to begin" className="h-10 rounded-[14px] bg-[#F1F4FC] p-1 ring-1 ring-[#E6ECF8] sm:h-[52px] sm:rounded-[17px]">
                 {(['start', 'join'] as const).map((v) => {
                   const Icon = v === 'start' ? Plus : Users
                   return (
                     <TabsTrigger
                       key={v}
                       value={v}
-                      className="rounded-[13px] text-[15px] font-semibold text-[#111A35]! data-active:bg-transparent! data-active:text-[#2878F0]! data-active:shadow-none! sm:text-[16px]"
+                      className="rounded-[12px] text-[14px] font-semibold text-[#111A35]! sm:rounded-[13px] data-active:bg-transparent! data-active:text-[#2878F0]! data-active:shadow-none! sm:text-[16px]"
                     >
                       {tab === v && (
                         <motion.span
                           layoutId="lobby-tab"
-                          className="absolute inset-0 rounded-[13px] bg-[linear-gradient(180deg,#F5F8FF,#E3ECFF)] shadow-[0_6px_14px_-6px_rgb(40_120_240/0.4),inset_0_1px_0_white] ring-1 ring-[#B9CEFF]"
+                          className="absolute inset-0 rounded-[12px] bg-[linear-gradient(180deg,#F5F8FF,#E3ECFF)] sm:rounded-[13px] shadow-[0_6px_14px_-6px_rgb(40_120_240/0.4),inset_0_1px_0_white] ring-1 ring-[#B9CEFF]"
                           transition={CALM}
                           aria-hidden
                         />
                       )}
-                      <Icon aria-hidden className="relative size-[18px]" strokeWidth={2.2} />
+                      <Icon aria-hidden className="relative size-4 sm:size-[18px]" strokeWidth={2.2} />
                       <span className="relative">{v === 'start' ? 'New session' : 'Join session'}</span>
                     </TabsTrigger>
                   )
@@ -242,7 +252,7 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
                   {tab === 'start' && (
                     <TabsContent key="start" value="start" forceMount asChild>
                       <Panel dir={-1}>
-                        <form onSubmit={submitNew} className="flex flex-col gap-5" noValidate>
+                        <form onSubmit={submitNew} className="flex flex-col gap-3 sm:gap-5" noValidate>
                           {customize ? (
                             <div className="grid gap-4">
                               <Field id={ids.nroom} label="Session ID">
@@ -276,19 +286,19 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
                               </Field>
                             </div>
                           ) : (
-                            <div className="grid gap-4" aria-live="polite">
+                            <div className="grid gap-3 sm:gap-4" aria-live="polite">
                               <div>
                                 <div className={labelCls}>Session ID</div>
                                 <SessionIdField value={newRoom} />
                               </div>
                               <div>
                                 <div className={labelCls}>Passcode</div>
-                                <div className="flex gap-2.5 sm:gap-3" translate="no" aria-label={`Passcode ${displayPasscode(newKey)}`}>
+                                <div className="flex gap-2 sm:gap-3" translate="no" aria-label={`Passcode ${displayPasscode(newKey)}`}>
                                   {passGroups.map((g, i) => (
                                     <span
                                       key={i}
                                       aria-hidden
-                                      className="grid h-[54px] flex-1 place-items-center rounded-[14px] bg-white font-mono text-[23px] font-bold tracking-[0.06em] shadow-[0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7] sm:h-[58px] sm:text-[26px]"
+                                      className="grid h-11 flex-1 place-items-center rounded-[13px] bg-white font-mono text-[20px] font-bold tracking-[0.06em] shadow-[0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7] sm:h-[58px] sm:rounded-[14px] sm:text-[26px]"
                                     >
                                       {g}
                                     </span>
@@ -335,7 +345,7 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
                   {tab === 'join' && (
                     <TabsContent key="join" value="join" forceMount asChild>
                       <Panel dir={1}>
-                        <form onSubmit={submitJoin} className="flex flex-col gap-4" noValidate>
+                        <form onSubmit={submitJoin} className="flex flex-col gap-3 sm:gap-4" noValidate>
                           <Button
                             variant={coarse ? 'default' : 'tonal'}
                             size="lg"
@@ -346,7 +356,7 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
                             <ScanLine aria-hidden /> Scan QR code
                           </Button>
 
-                          <div className="flex items-center gap-3 text-[13px] text-[#56627E]" aria-hidden>
+                          <div className="flex items-center gap-3 text-[13px] text-[#56627E] max-lg:[@media(max-height:660px)]:hidden" aria-hidden>
                             <span className="h-px flex-1 bg-[#DFE6F7]" /> or type the codes <span className="h-px flex-1 bg-[#DFE6F7]" />
                           </div>
 
@@ -394,7 +404,7 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
                             variant={coarse ? 'tonal' : 'default'}
                             size="lg"
                             disabled={!!busy || !!fatal}
-                            className={cn('mt-1', coarse ? secondaryCls : primaryCls)}
+                            className={cn('sm:mt-1', coarse ? secondaryCls : primaryCls)}
                           >
                             {joinBusy && <Loader2 className="animate-spin" aria-hidden />}
                             {joinBusy ? busy : 'Join session'}
@@ -410,36 +420,36 @@ export function Lobby({ busy, error, fatal, prefill, onStart, onDiscardAndStart,
           </section>
         </motion.div>
 
-        <motion.div {...rise(reduced, 0.14)} className="mx-auto mt-6 w-full max-w-[640px] px-1 pb-4 max-lg:order-2 lg:col-start-1 lg:px-0 lg:pb-0 lg:row-start-2 lg:mx-0 lg:-mt-9 lg:-ml-3 lg:w-[106%] lg:max-w-none">
-          <HeroArt />
+        <motion.div {...rise(reduced, 0.14)} className="mx-auto mt-1 flex min-h-[52px] w-full max-w-[640px] flex-1 basis-0 items-center justify-center px-1 pt-1 pb-2.5 [container-type:size] max-lg:order-2 sm:mt-4 sm:pb-4 lg:col-start-1 lg:row-start-2 lg:mx-0 lg:-mt-6 lg:-ml-3 lg:h-full lg:min-h-0 lg:w-[106%] lg:max-w-none lg:px-0 lg:pb-3">
+          <HeroArt className="-mt-[calc(min(100cqw,232cqh)*0.07)] w-[min(100cqw,232cqh)] shrink-0 lg:mt-0 lg:w-[min(100cqw,200cqh)]" />
         </motion.div>
       </main>
 
       {/* ------------------------------ benefits (informational, not buttons) ------------------------------ */}
-      <section aria-label="Why Connect" className="relative z-[1] mx-auto mt-6 w-full max-w-[1296px] px-5 sm:px-8 lg:mt-4">
+      <section aria-label="Why Connect" className="relative z-[1] mx-auto mt-2 w-full shrink-0 max-lg:[@media(max-height:780px)]:hidden sm:mt-4 lg:[@media(max-height:730px)]:hidden max-w-[1296px] px-5 sm:px-8 lg:mt-4">
         <ul className="grid grid-cols-3">
           {BENEFITS.map(({ icon: Icon, title, text }, i) => (
             <li
               key={title}
               className={cn(
-                'flex flex-col items-center gap-2 px-1.5 text-center md:flex-row md:justify-center md:gap-4 md:px-5 md:text-left',
+                'flex flex-col items-center gap-1 px-1 text-center sm:gap-2 sm:px-1.5 md:flex-row md:justify-center md:gap-4 md:px-5 md:text-left',
                 i > 0 && 'border-l border-[#DFE6F7]',
               )}
             >
-              <span className="grid size-12 shrink-0 place-items-center rounded-full bg-[linear-gradient(180deg,#F3F6FF,#E3EBFF)] text-[#2878F0] shadow-[inset_0_1px_0_white] ring-1 ring-[#DCE5FA] md:rounded-[15px] lg:size-[54px]">
-                <Icon aria-hidden className="size-[22px] lg:size-6" strokeWidth={1.9} />
+              <span className="grid size-9 shrink-0 place-items-center rounded-full bg-[linear-gradient(180deg,#F3F6FF,#E3EBFF)] text-[#2878F0] shadow-[inset_0_1px_0_white] ring-1 ring-[#DCE5FA] sm:size-12 md:rounded-[15px] lg:size-[54px]">
+                <Icon aria-hidden className="size-[17px] sm:size-[22px] lg:size-6" strokeWidth={1.9} />
               </span>
               <div className="min-w-0">
-                <h2 className="text-[14px] leading-tight font-semibold tracking-[-0.01em] sm:text-[16px] lg:text-[18px]">{title}</h2>
-                <p className="mt-1 text-[12.5px] leading-snug text-[#56627E] sm:text-[14px] md:mt-0.5 lg:text-[14.5px]">{text}</p>
+                <h2 className="text-[12.5px] leading-tight font-semibold tracking-[-0.01em] whitespace-nowrap sm:text-[16px] sm:whitespace-normal lg:text-[18px]">{title}</h2>
+                <p className="mt-0.5 text-[11px] leading-[1.3] text-[#56627E] sm:mt-1 sm:leading-snug sm:text-[14px] md:mt-0.5 lg:text-[14.5px]">{text}</p>
               </div>
             </li>
           ))}
         </ul>
       </section>
 
-      <footer className="relative z-[1] mx-auto mt-auto flex w-full max-w-[1296px] justify-center px-5 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-8">
-        <Button variant="ghost" size="sm" onClick={() => setConfirmWipe(true)} className="text-[#56627E] hover:bg-white/60 hover:text-danger-ink">
+      <footer className="relative z-[1] mx-auto flex w-full max-w-[1296px] shrink-0 justify-center px-5 pt-0.5 pb-[max(0.125rem,env(safe-area-inset-bottom))] sm:px-8 sm:pt-2 sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        <Button variant="ghost" size="sm" onClick={() => setConfirmWipe(true)} className="h-8 text-[12px] text-[#56627E] max-sm:h-7 hover:bg-white/60 hover:text-danger-ink sm:text-[13px]">
           <Trash2 aria-hidden /> Erase all local data
         </Button>
       </footer>
@@ -493,13 +503,13 @@ function Dot() {
 function TrustPills({ compact, className }: { compact?: boolean; className?: string }) {
   const pill = cn(
     'inline-flex items-center rounded-full bg-white/85 font-medium whitespace-nowrap shadow-[0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7]',
-    compact ? 'h-8 gap-1 px-2 text-[12px] min-[400px]:gap-1.5 min-[400px]:px-2.5 min-[400px]:text-[12.5px]' : 'h-[34px] gap-2 px-3.5 text-[14px]',
+    compact ? 'h-7 gap-1 px-2 text-[11px] min-[400px]:gap-1.5 min-[400px]:px-2.5 min-[400px]:text-[11.5px] sm:h-8 sm:text-[12.5px]' : 'h-[34px] gap-2 px-3.5 text-[14px]',
   )
-  const icon = compact ? 'size-3.5' : 'size-4'
+  const icon = compact ? 'size-3 sm:size-3.5' : 'size-4'
   return (
     <ul className={cn('flex-wrap items-center gap-1 sm:gap-1.5 lg:gap-2.5', className)} aria-label="Security">
       <li className={pill}>
-        <span aria-hidden className="size-2 rounded-full bg-[#16B879] shadow-[0_0_0_3px_rgb(22_184_121/0.18)]" /> Direct P2P
+        <span aria-hidden className={cn('rounded-full bg-[#16B879] shadow-[0_0_0_3px_rgb(22_184_121/0.18)]', compact ? 'size-1.5 sm:size-2' : 'size-2')} /> Direct P2P
       </li>
       <li className={pill}>
         <Lock aria-hidden className={icon} strokeWidth={2} /> End-to-end Encrypted
@@ -511,17 +521,17 @@ function TrustPills({ compact, className }: { compact?: boolean; className?: str
   )
 }
 
-const labelCls = 'mb-2 text-[12.5px] font-semibold tracking-[0.08em] text-[#56627E] uppercase'
+const labelCls = 'mb-1 text-[11px] leading-[14px] font-semibold tracking-[0.08em] text-[#56627E] uppercase sm:mb-2 sm:text-[12.5px]'
 
-const codeActionCls = 'justify-self-center text-[14.5px] font-medium text-[#111A35] hover:bg-[#EEF3FF] sm:text-[15px]'
+const codeActionCls = 'justify-self-center text-[13.5px] max-sm:h-7 font-medium text-[#111A35] hover:bg-[#EEF3FF] sm:text-[15px]'
 
 const primaryCls = cn(
-  'h-[54px] w-full rounded-[16px] text-[16.5px] font-semibold text-white',
+  'h-12 w-full rounded-[15px] text-[15.5px] font-semibold text-white sm:h-[54px] sm:rounded-[16px] sm:text-[16.5px]',
   'bg-[linear-gradient(90deg,#1E8BF7_0%,#2878F0_45%,#7A6BFF_80%,#875BFF_100%)] shadow-[0_14px_30px_-14px_rgb(40_120_240/0.75),inset_0_1px_0_rgb(255_255_255/0.25)]',
   'transition-[filter,box-shadow,transform] duration-200 hover:brightness-[1.06] hover:shadow-[0_18px_34px_-14px_rgb(40_120_240/0.85),inset_0_1px_0_rgb(255_255_255/0.25)] active:translate-y-px active:brightness-95',
 )
 
-const secondaryCls = 'h-[52px] w-full rounded-[16px] bg-[#EEF3FF] text-[15.5px] font-semibold text-[#1F63D6] ring-1 ring-[#DCE5FA] hover:bg-[#E4ECFF]'
+const secondaryCls = 'h-12 w-full rounded-[15px] bg-[#EEF3FF] text-[15px] sm:h-[52px] sm:rounded-[16px] sm:text-[15.5px] font-semibold text-[#1F63D6] ring-1 ring-[#DCE5FA] hover:bg-[#E4ECFF]'
 
 export const inputCls = cn(
   'h-12 w-full rounded-[14px] border border-transparent bg-mist px-4 text-[16px] text-ink placeholder:text-ink-3',
@@ -531,7 +541,7 @@ export const inputCls = cn(
 )
 
 /** Landing variant of the field: white, hairline border, blue focus halo. */
-const fieldCls = cn(inputCls, 'h-[50px] border-[#DFE6F7] bg-white hover:border-[#C9D6F2] hover:bg-white focus:border-[#2878F0] focus:ring-[#2878F0]/15')
+const fieldCls = cn(inputCls, 'h-11 border-[#DFE6F7] sm:h-[50px] bg-white hover:border-[#C9D6F2] hover:bg-white focus:border-[#2878F0] focus:ring-[#2878F0]/15')
 
 function Field({ id, label, children }: { id: string; label: string; children: ReactNode }) {
   return (
@@ -556,8 +566,8 @@ function SessionIdField({ value }: { value: string }) {
       })
       .catch(() => toast.error('Couldn’t copy. Select it and copy it yourself.'))
   return (
-    <div className="flex h-[52px] items-center gap-2 rounded-[14px] bg-white pr-2 pl-4 shadow-[0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7]">
-      <span className="min-w-0 flex-1 truncate font-mono text-[18px] font-medium tracking-[-0.01em] sm:text-[19px]" translate="no">
+    <div className="flex h-11 items-center gap-2 rounded-[13px] bg-white pr-1.5 pl-3.5 sm:h-[52px] sm:rounded-[14px] sm:pr-2 sm:pl-4 shadow-[0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7]">
+      <span className="min-w-0 flex-1 truncate font-mono text-[16px] font-medium tracking-[-0.01em] sm:text-[19px]" translate="no">
         {value}
       </span>
       <Button
@@ -581,7 +591,7 @@ function Panel({ dir, children, ...rest }: { dir: number; children: ReactNode })
   return (
     <motion.div
       {...rest}
-      className="pt-5"
+      className="pt-3 sm:pt-5"
       initial={{ opacity: 0, x: dir * dx }}
       animate={{ opacity: 1, x: 0, transition: { ...CALM, opacity: { duration: 0.2 } } }}
       exit={{ opacity: 0, x: dir * dx, transition: LIQUID_CLOSE }}

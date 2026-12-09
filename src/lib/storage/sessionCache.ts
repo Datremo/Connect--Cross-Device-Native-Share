@@ -1,4 +1,5 @@
 import { CACHE_TTL_MS, ENDED_TTL_MS } from '../config'
+import { forgetDevice } from '../p2p/resume'
 import type { ItemMeta } from '../transfers/items'
 import { getChunkStore, wipeAllChunkStorage, type ChunkStore } from './chunkStore'
 import {
@@ -228,6 +229,7 @@ export class SessionCache {
 
 /** Nuclear option used by "wipe this device": every session cache + chunk store. */
 export async function wipeAllLocalData(): Promise<void> {
+  await forgetDevice()
   await wipeAllChunkStorage()
   await closeDB()
   await new Promise<void>((resolve) => {

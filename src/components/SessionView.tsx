@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import type { SessionController } from '../lib/session/controller'
 import { SessionContext, useController, useSession } from '../lib/session/store'
 import { fromClipboardEvent, isEmptyIngest, snapshotDrop } from '../lib/transfers/ingest'
+import { sharedCount, type SharedPayload } from '../lib/transfers/shareTarget'
 import { TopBar } from './TopBar'
 import { Composer } from './Composer'
 import { Feed } from './Feed'
@@ -19,10 +20,18 @@ const FolderSheet = lazy(() => import('./FolderSheet'))
 
 export type { PreviewTarget }
 
-export function SessionView({ controller, onExit }: { controller: SessionController; onExit: () => void }) {
+interface ViewProps {
+  controller: SessionController
+  onExit: () => void
+  /** items shared to the app from another app's share sheet, sent once this device can send */
+  shared?: SharedPayload | null
+  onSharedSent?: () => void
+}
+
+export function SessionView({ controller, onExit, shared = null, onSharedSent }: ViewProps) {
   return (
     <SessionContext.Provider value={controller}>
-      <SessionShell onExit={onExit} />
+      <SessionShell onExit={onExit} shared={shared} onSharedSent={onSharedSent} />
     </SessionContext.Provider>
   )
 }
@@ -30,7 +39,7 @@ export function SessionView({ controller, onExit }: { controller: SessionControl
 const isEditable = (el: EventTarget | null): boolean =>
   el instanceof HTMLElement && (el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')
 
-function SessionShell({ onExit }: { onExit: () => void }) {
+function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'controller'>) {
   const c = useController()
   const s = useSession()
   const dispatch = useDispatchIngest()
@@ -43,6 +52,15 @@ function SessionShell({ onExit }: { onExit: () => void }) {
   const dragDepth = useRef(0)
   const live = useRef<HTMLDivElement>(null)
   const canSend = s.canSend
+
+  // Share → Connect: send what another app shared, the same way a drop or paste is sent
+  useEffect(() => {
+    if (!shared || !canSend) return
+    const n = sharedCount(shared)
+    dispatch({ files: shared.files, folders: [], text: shared.text })
+    onSharedSent?.()
+    toast.success(n === 1 ? 'Shared item sent to your devices' : `${n} shared items sent to your devices`)
+  }, [shared, canSend, dispatch, onSharedSent])
 
   const ui = useMemo<SessionUi>(
     () => ({
@@ -257,11 +275,11 @@ function EndedScreen({ by, onExit }: { by: string | null; onExit: () => void }) 
           <ShieldCheck size={26} aria-hidden />
         </span>
         <h1 className="text-[24px] leading-tight font-bold tracking-[-0.03em] text-balance">
-          {left ? 'You left, and this device is wiped' : 'Session ended and wiped'}
+          {left ? 'You’re logged out of this device' : 'Session ended and wiped'}
         </h1>
         <p className="mt-2 text-[15px] text-ink-2">
           {left
-            ? 'The session continues on your other devices.'
+            ? 'Its copy is erased. The session continues on your other devices.'
             : by === 'you'
               ? 'You ended it on every connected device.'
               : `${by ?? 'Another device'} ended it on every connected device.`}

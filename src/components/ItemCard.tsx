@@ -783,19 +783,19 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
         <span className="block truncate text-[12.5px] font-semibold text-[#56627E]" translate="no">
           {host}
         </span>
-        <span className="line-clamp-2 text-[14.5px] leading-snug font-medium break-all text-[#1F63D6]">{text.trim()}</span>
+        <span className="line-clamp-1 text-[14px] leading-snug font-medium break-all text-[#1F63D6]">{text.trim()}</span>
       </>
     ) : fmt === 'code' ? (
       <code className={cn('block font-mono text-[13px] leading-snug break-words whitespace-pre-wrap', !expanded && 'line-clamp-2')} translate="no">
         {text}
       </code>
     ) : (
-      <span className={cn('block text-[15.5px] leading-snug font-semibold tracking-[-0.01em] break-words whitespace-pre-wrap', !expanded && 'line-clamp-2')}>{text}</span>
+      <span className={cn('block text-[15px] leading-snug font-semibold tracking-[-0.01em] break-words whitespace-pre-wrap', !expanded && 'line-clamp-2')}>{text}</span>
     )
   } else {
     const name = meta.kind === 'folder' ? (meta.name ?? 'Folder') : (f?.entry.name ?? item.title)
     title = (
-      <span className="line-clamp-2 text-[15.5px] leading-snug font-semibold tracking-[-0.01em] [overflow-wrap:anywhere]" title={name} translate="no">
+      <span className="block truncate text-[15px] leading-snug font-semibold tracking-[-0.01em]" title={name} translate="no">
         {name}
       </span>
     )
@@ -894,7 +894,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
     <div className="flex flex-col">
       <div className="flex items-center gap-3 p-3">
         {tile}
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="min-w-0">{title}</div>
           <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-[12.5px] leading-[1.35] text-[#56627E]">
             <span className="max-w-full truncate">{item.fromSelf ? 'You' : meta.from.label}</span>
