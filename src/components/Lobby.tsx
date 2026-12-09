@@ -160,10 +160,12 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
 
 
   return (
-    <div className="relative flex h-dvh flex-col overflow-x-hidden overflow-y-auto overscroll-none text-[#111A35]">
+    <div className="relative flex min-h-dvh flex-col overflow-x-hidden text-[#111A35] lg:h-dvh lg:min-h-0 lg:overflow-y-auto lg:overscroll-none">
       <LobbyBackdrop />
 
       {/* ------------------------------ header: brand + trust, nothing else ------------------------------ */}
+      {/* phone: header, headline, art and session card always fill exactly the first screen; benefits follow below */}
+      <div className="flex min-h-dvh shrink-0 flex-col lg:contents">
       <header className="relative z-10 pt-[env(safe-area-inset-top)] lg:rounded-b-[24px] lg:border-b lg:border-[#DFE6F7]/80 lg:bg-white/75 lg:shadow-[0_10px_30px_-22px_rgb(40_80_160/0.35)] lg:backdrop-blur-xl">
         <div className="mx-auto flex h-[52px] w-full max-w-[1296px] items-center justify-between gap-4 px-5 pt-1 sm:h-16 sm:px-8 sm:pt-2 lg:h-[74px] lg:pt-0">
           <div className="flex items-center gap-3">
@@ -185,9 +187,9 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
       </header>
 
       {/* ------------------------------ hero ------------------------------ */}
-      <main className="relative z-[1] mx-auto flex w-full max-w-[1296px] flex-1 flex-col px-5 pt-3 sm:px-8 sm:pt-6 lg:grid lg:grid-cols-[minmax(0,1fr)_420px] lg:grid-rows-[auto_minmax(0,1fr)] lg:gap-x-12 lg:pt-9 lg:[@media(max-height:760px)]:pt-4 xl:grid-cols-[minmax(0,1fr)_484px] xl:gap-x-16">
+      <main className="relative z-[1] mx-auto flex w-full max-w-[1296px] flex-1 flex-col px-5 pt-3 pb-3 sm:px-8 sm:pb-5 lg:pb-0 max-lg:[@media(max-height:660px)]:pb-1.5 sm:pt-6 lg:grid lg:grid-cols-[minmax(0,1fr)_420px] lg:grid-rows-[auto_minmax(0,1fr)] lg:gap-x-12 lg:pt-9 lg:[@media(max-height:760px)]:pt-4 xl:grid-cols-[minmax(0,1fr)_484px] xl:gap-x-16">
         <motion.div {...rise(reduced, 0)} className="text-left lg:col-start-1 lg:row-start-1">
-          <p className="inline-flex h-7 items-center gap-1.5 rounded-full max-lg:[@media(max-height:760px)]:hidden bg-[#EEF3FF]/90 px-3 text-[12px] font-medium ring-1 ring-[#DCE5FA] sm:h-[34px] sm:gap-2 sm:px-3.5 sm:text-[14.5px]">
+          <p className="inline-flex h-7 items-center gap-1.5 rounded-full max-lg:[@media(max-height:700px)]:hidden bg-[#EEF3FF]/90 px-3 text-[12px] font-medium ring-1 ring-[#DCE5FA] sm:h-[34px] sm:gap-2 sm:px-3.5 sm:text-[14.5px]">
             <Zap aria-hidden className="size-3.5 fill-[#2878F0] text-[#2878F0] sm:size-4" />
             Instant <Dot /> Private <Dot /> Peer-to-Peer
           </p>
@@ -198,7 +200,7 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
             </span>
             <br /> between your devices
           </h1>
-          <p className="mt-1.5 max-w-[560px] text-[13.5px] leading-[1.42] max-lg:[@media(max-height:700px)]:hidden text-pretty text-[#56627E] sm:mt-3.5 sm:text-[18px] lg:mt-5 xl:text-[19.5px]">
+          <p className="mt-1.5 max-w-[560px] text-[13.5px] leading-[1.42] max-lg:[@media(max-height:650px)]:hidden text-pretty text-[#56627E] sm:mt-3.5 sm:text-[18px] lg:mt-5 xl:text-[19.5px]">
             Transfer files, photos, folders and clipboard in real time — instantly, privately and without the cloud.
           </p>
         </motion.div>
@@ -356,7 +358,7 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
                             <ScanLine aria-hidden /> Scan QR code
                           </Button>
 
-                          <div className="flex items-center gap-3 text-[13px] text-[#56627E] max-lg:[@media(max-height:660px)]:hidden" aria-hidden>
+                          <div className="flex items-center gap-3 text-[13px] text-[#56627E] max-lg:[@media(max-height:770px)]:hidden" aria-hidden>
                             <span className="h-px flex-1 bg-[#DFE6F7]" /> or type the codes <span className="h-px flex-1 bg-[#DFE6F7]" />
                           </div>
 
@@ -420,13 +422,14 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
           </section>
         </motion.div>
 
-        <motion.div {...rise(reduced, 0.14)} className="mx-auto mt-1 flex min-h-[52px] w-full max-w-[640px] flex-1 basis-0 items-center justify-center px-1 pt-1 pb-2.5 [container-type:size] max-lg:order-2 sm:mt-4 sm:pb-4 lg:col-start-1 lg:row-start-2 lg:mx-0 lg:-mt-6 lg:-ml-3 lg:h-full lg:min-h-0 lg:w-[106%] lg:max-w-none lg:px-0 lg:pb-3">
+        <motion.div {...rise(reduced, 0.14)} className="mx-auto mt-1 flex min-h-[124px] w-full max-lg:[@media(max-height:760px)]:min-h-[112px] max-w-[640px] flex-1 basis-0 items-center justify-center px-1 pt-1 pb-2.5 [container-type:size] max-lg:order-2 sm:mt-4 sm:pb-4 lg:col-start-1 lg:row-start-2 lg:mx-0 lg:-mt-6 lg:-ml-3 lg:h-full lg:min-h-0 lg:w-[106%] lg:max-w-none lg:px-0 lg:pb-3">
           <HeroArt className="-mt-[calc(min(100cqw,232cqh)*0.07)] w-[min(100cqw,232cqh)] shrink-0 lg:mt-0 lg:w-[min(100cqw,200cqh)]" />
         </motion.div>
       </main>
+      </div>
 
       {/* ------------------------------ benefits (informational, not buttons) ------------------------------ */}
-      <section aria-label="Why Connect" className="relative z-[1] mx-auto mt-2 w-full shrink-0 max-lg:[@media(max-height:780px)]:hidden sm:mt-4 lg:[@media(max-height:730px)]:hidden max-w-[1296px] px-5 sm:px-8 lg:mt-4">
+      <section aria-label="Why Connect" className="relative z-[1] mx-auto mt-4 w-full shrink-0 sm:mt-4 lg:[@media(max-height:730px)]:hidden max-w-[1296px] px-5 sm:px-8 lg:mt-4">
         <ul className="grid grid-cols-3">
           {BENEFITS.map(({ icon: Icon, title, text }, i) => (
             <li
@@ -448,8 +451,8 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
         </ul>
       </section>
 
-      <footer className="relative z-[1] mx-auto flex w-full max-w-[1296px] shrink-0 justify-center px-5 pt-0.5 pb-[max(0.125rem,env(safe-area-inset-bottom))] sm:px-8 sm:pt-2 sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <Button variant="ghost" size="sm" onClick={() => setConfirmWipe(true)} className="h-8 text-[12px] text-[#56627E] max-sm:h-7 hover:bg-white/60 hover:text-danger-ink sm:text-[13px]">
+      <footer className="relative z-[1] mx-auto flex w-full max-w-[1296px] shrink-0 justify-center px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-8 sm:pt-2 sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        <Button variant="ghost" size="sm" onClick={() => setConfirmWipe(true)} className="h-8 text-[12.5px] text-[#56627E] hover:bg-white/60 hover:text-danger-ink sm:text-[13px]">
           <Trash2 aria-hidden /> Erase all local data
         </Button>
       </footer>
