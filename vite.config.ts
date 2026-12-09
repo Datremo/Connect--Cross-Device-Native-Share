@@ -1,0 +1,65 @@
+import { fileURLToPath, URL } from 'node:url'
+import { defineConfig, type PluginOption } from 'vite'
+import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
+import basicSsl from '@vitejs/plugin-basic-ssl'
+import { VitePWA } from 'vite-plugin-pwa'
+
+// `--mode lan` (npm run dev:lan / preview:lan) serves HTTPS with a self-signed
+// cert so phones on the same Wi-Fi get a secure context (WebCrypto, camera,
+// clipboard all require one).
+export default defineConfig(({ mode }) => {
+  const plugins: PluginOption[] = [
+    react(),
+    tailwindcss(),
+    VitePWA({
+      registerType: 'autoUpdate',
+      injectRegister: false,
+      includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
+      manifest: {
+        name: 'Connect: device bridge',
+        short_name: 'Connect',
+        description:
+          'Ephemeral, end-to-end encrypted clipboard and file bridge between your own devices. No accounts, no cloud.',
+        theme_color: '#f4f7fb',
+        background_color: '#f4f7fb',
+        display: 'standalone',
+        orientation: 'any',
+        start_url: '/',
+        scope: '/',
+        icons: [
+          { src: 'pwa-192.png', sizes: '192x192', type: 'image/png' },
+          { src: 'pwa-512.png', sizes: '512x512', type: 'image/png' },
+          { src: 'pwa-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+        ],
+      },
+      workbox: {
+        // App shell only. Session content never lives in Cache Storage.
+        globPatterns: ['**/*.{js,css,html,svg,png,woff2,webmanifest}'],
+        navigateFallback: '/index.html',
+        // streamed downloads of large received files are answered by stream-sw.js, never the shell
+        navigateFallbackDenylist: [/^\/__connect-dl\//],
+        // registers its fetch handler before Workbox's: streams only, nothing cached
+        importScripts: ['stream-sw.js'],
+        runtimeCaching: [],
+        cleanupOutdatedCaches: true,
+        maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
+      },
+      devOptions: { enabled: false },
+    }),
+  ]
+  if (mode === 'lan') plugins.push(basicSsl())
+
+  return {
+    plugins,
+    resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
+    worker: { format: 'es' },
+    build: {
+      target: 'es2022',
+      sourcemap: false,
+      chunkSizeWarningLimit: 600,
+    },
+    server: { host: mode === 'lan' ? true : undefined },
+    preview: { host: mode === 'lan' ? true : undefined },
+  }
+})

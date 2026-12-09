@@ -1,0 +1,57 @@
+import type { TurnServerConfig } from 'trystero'
+
+/** Globally unique Trystero namespace for this app. Changing it splits the network. */
+export const APP_ID = 'connect-bridge.app/v1'
+
+/** Bytes per pulled chunk (request/response over the `chunk` action). */
+export const CHUNK_SIZE = 256 * 1024
+/** Concurrent chunk requests per file transfer (sliding window = backpressure). */
+export const PULL_WINDOW = 6
+/** Items at or below this total size are fetched automatically on arrival. */
+export const AUTO_FETCH_MAX = 16 * 1024 * 1024
+/**
+ * Files at or above this size stream live from the sender: the sender serves them
+ * straight from its native File (never copied into OPFS), and a receiver saves them
+ * by piping chunks to disk (save picker or service-worker download), never into RAM.
+ */
+export const STREAM_MIN = 64 * 1024 * 1024
+export const isLiveSize = (bytes: number): boolean => bytes >= STREAM_MIN
+/** Text up to this many bytes travels inline in the item; larger text becomes a .txt file. */
+export const INLINE_TEXT_MAX = 256 * 1024
+/** Received chunks are folded into a composite Blob every this many bytes. */
+export const BLOB_BATCH = 8 * 1024 * 1024
+
+export const REQUEST_TIMEOUT_MS = 45_000
+export const PING_INTERVAL_MS = 15_000
+/** Abandoned (never-ended) local caches are purged after this. */
+export const CACHE_TTL_MS = 24 * 60 * 60 * 1000
+/** How long an ended epoch id is remembered to wipe stale devices that reappear. */
+export const ENDED_TTL_MS = 7 * 24 * 60 * 60 * 1000
+export const PBKDF2_ITERATIONS = 600_000
+
+const list = (v: string | undefined): string[] =>
+  (v ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+/** ICE configuration from optional VITE_* env vars. Unset → Trystero's default STUN (Google + Cloudflare). */
+export function iceConfig(): { rtcConfig?: RTCConfiguration; turnConfig?: TurnServerConfig[] } {
+  const env = import.meta.env
+  const stun = list(env.VITE_STUN_URL as string | undefined)
+  const turn = list(env.VITE_TURN_URL as string | undefined)
+  const out: { rtcConfig?: RTCConfiguration; turnConfig?: TurnServerConfig[] } = {}
+  if (stun.length) out.rtcConfig = { iceServers: stun.map((urls) => ({ urls })) }
+  if (turn.length) {
+    out.turnConfig = [
+      {
+        urls: turn,
+        username: (env.VITE_TURN_USERNAME as string | undefined) || undefined,
+        credential: (env.VITE_TURN_CREDENTIAL as string | undefined) || undefined,
+      },
+    ]
+  }
+  return out
+}
+
+export const hasTurn = (): boolean => list(import.meta.env.VITE_TURN_URL as string | undefined).length > 0

@@ -1,0 +1,73 @@
+import { isValidItemMeta, type ItemMeta } from '../transfers/items'
+
+/**
+ * Control messages on the `ctl` action. Every field is validated on receipt.
+ * All devices are equal peers: any of them may add, delete or end.
+ * `hello.since` is when the sender's epoch was minted; when two peers meet with
+ * different epochs, the older one (ties: smaller id) wins and the other converges.
+ * `hello.ended` lists epochs the sender saw ended, so stale devices can't revive them.
+ */
+export type CtlMessage =
+  | { t: 'hello'; epoch: string | null; since: number; items: ItemMeta[]; deleted: string[]; have: string[]; ended: string[] }
+  | { t: 'add'; item: ItemMeta }
+  | { t: 'del'; id: string }
+  | { t: 'have'; keys: string[] }
+  | { t: 'end'; epoch: string }
+
+/** Per-device profile (Trystero makeUserState): each device can only write its own slot. */
+export interface DeviceProfile {
+  label: string
+  device: string
+  browser: string
+  mobile: boolean
+}
+
+/** `chunk` request action payload. Response is an ArrayBuffer. */
+export interface ChunkRequest {
+  key: string
+  index: number
+}
+
+/** `digest` request action payload. Response: 32-byte SHA-256 root over the file's chunk digests. */
+export interface DigestRequest {
+  key: string
+}
+
+const strArr = (v: unknown, maxLen: number, maxItem = 128): v is string[] =>
+  Array.isArray(v) && v.length <= maxLen && v.every((s) => typeof s === 'string' && s.length <= maxItem)
+
+export function parseCtl(v: unknown): CtlMessage | null {
+  if (!v || typeof v !== 'object') return null
+  const m = v as Record<string, unknown>
+  switch (m.t) {
+    case 'hello': {
+      if (!(m.epoch === null || (typeof m.epoch === 'string' && m.epoch.length <= 64))) return null
+      if (!Array.isArray(m.items) || m.items.length > 5000) return null
+      if (!strArr(m.deleted, 20_000) || !strArr(m.have, 200_000)) return null
+      const since = typeof m.since === 'number' && Number.isFinite(m.since) && m.since >= 0 ? m.since : 0
+      const ended = strArr(m.ended, 64, 64) ? m.ended : []
+      const items = (m.items as unknown[]).filter(isValidItemMeta)
+      return { t: 'hello', epoch: m.epoch as string | null, since, items, deleted: m.deleted, have: m.have, ended }
+    }
+    case 'add':
+      return isValidItemMeta(m.item) ? { t: 'add', item: m.item } : null
+    case 'del':
+      return typeof m.id === 'string' && m.id.length <= 64 ? { t: 'del', id: m.id } : null
+    case 'have':
+      return strArr(m.keys, 200_000) ? { t: 'have', keys: m.keys } : null
+    case 'end':
+      return typeof m.epoch === 'string' && m.epoch.length <= 64 ? { t: 'end', epoch: m.epoch } : null
+    default:
+      return null
+  }
+}
+
+export function isDigestRequest(v: unknown): v is DigestRequest {
+  return !!v && typeof v === 'object' && typeof (v as Record<string, unknown>).key === 'string' && ((v as Record<string, unknown>).key as string).length <= 128
+}
+
+export function isChunkRequest(v: unknown): v is ChunkRequest {
+  if (!v || typeof v !== 'object') return false
+  const r = v as Record<string, unknown>
+  return typeof r.key === 'string' && r.key.length <= 128 && Number.isSafeInteger(r.index) && (r.index as number) >= 0
+}

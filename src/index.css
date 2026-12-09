@@ -1,0 +1,419 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn/tailwind.css';
+
+/*
+ * Connect light system. See .claude/skills/frontend-craft/SKILL.md.
+ * Light only: no dark variant is shipped.
+ */
+
+@theme {
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace;
+  --font-heading: var(--font-sans);
+
+  /* surfaces */
+  /* the landing / workspace palette: airy periwinkle canvas, navy ink, blue→violet brand */
+  --color-canvas: #f7f9ff;
+  --color-surface: #ffffff;
+  --color-mist: #eef3ff;
+  --color-mist-strong: #e2eaff;
+  --color-hairline: rgb(40 70 160 / 0.12);
+  --color-hairline-strong: rgb(40 70 160 / 0.2);
+
+  /* text */
+  --color-ink: #111a35;
+  --color-ink-2: #56627e;
+  --color-ink-3: #67728c;
+
+  /* primary blue */
+  --color-brand: #2878f0;
+  --color-brand-hover: #1f6be0;
+  --color-brand-press: #1a5fcc;
+  --color-brand-tint: #eaf1ff;
+  --color-brand-ink: #1f63d6;
+
+  /* live P2P state only */
+  --color-live: #16b879;
+  --color-live-ink: #0b7a50;
+  --color-live-tint: #e9fbf3;
+
+  /* destructive only */
+  --color-danger: #e2414f;
+  --color-danger-hover: #d23a4b;
+  --color-danger-ink: #c22f40;
+  --color-danger-tint: #ffeef0;
+
+  /* relayed / reconnecting / waiting */
+  --color-caution: #9a5b00;
+  --color-caution-dot: #f0a928;
+  --color-caution-tint: #fff5e3;
+
+  --shadow-whisper: 0 1px 2px rgb(17 26 53 / 0.04), 0 1px 1px rgb(17 26 53 / 0.03);
+  --shadow-lift: 0 10px 28px -14px rgb(40 70 160 / 0.32), 0 2px 4px rgb(17 26 53 / 0.04);
+  --shadow-float: 0 24px 60px -28px rgb(40 70 160 / 0.42), 0 2px 6px rgb(17 26 53 / 0.05);
+
+  /* liquid spring (ζ≈0.63, ~8% overshoot, settles softly) for CSS-driven overlays */
+  --ease-spring: linear(0, 0.024, 0.087, 0.175, 0.28, 0.391, 0.502, 0.608, 0.705, 0.792, 0.866, 0.928, 0.978, 1.016, 1.044, 1.063, 1.074, 1.079, 1.079, 1.076, 1.07, 1.062, 1.053, 1.044, 1.036, 1.028, 1.02, 1.014, 1.008, 1.004, 1, 0.998, 0.996, 0.995, 0.994, 0.994, 0.994, 0.994, 0.995, 0.995, 1);
+  --ease-melt: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  --animate-live-ring: live-ring 2.4s ease-out infinite;
+
+  /* liquid open / close: scale rides the spring, opacity + blur ease separately
+     (blur can't follow an overshooting curve). Uses the `scale` property so it
+     composes with translate-based centring and vaul's transform. */
+  --animate-liquid-in: liquid-swell 560ms var(--ease-spring) both, liquid-clear 220ms ease-out both;
+  --animate-liquid-out: liquid-melt 200ms var(--ease-melt) both;
+  --animate-liquid-rise: liquid-rise 600ms var(--ease-spring) both;
+  @keyframes liquid-swell {
+    from { scale: 0.92; }
+    to { scale: 1; }
+  }
+  @keyframes liquid-clear {
+    from { opacity: 0; filter: blur(4px); }
+    to { opacity: 1; filter: blur(0); }
+  }
+  @keyframes liquid-melt {
+    from { opacity: 1; scale: 1; filter: blur(0); }
+    to { opacity: 0; scale: 0.92; filter: blur(4px); }
+  }
+  @keyframes liquid-rise {
+    from { scale: 0.97 0.94; }
+    to { scale: 1; }
+  }
+  @keyframes live-ring {
+    0% { box-shadow: 0 0 0 0 rgb(22 184 121 / 0.35); }
+    70%, 100% { box-shadow: 0 0 0 6px rgb(22 184 121 / 0); }
+  }
+}
+
+/* shadcn semantic tokens, re-pointed at the Connect palette */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+  --background: #f7f9ff;
+  --foreground: #111a35;
+  --card: #ffffff;
+  --card-foreground: #111a35;
+  --popover: #ffffff;
+  --popover-foreground: #111a35;
+  --primary: #2878f0;
+  --primary-foreground: #ffffff;
+  --secondary: #eef3ff;
+  --secondary-foreground: #111a35;
+  --muted: #eef3ff;
+  --muted-foreground: #56627e;
+  --accent: #eaf1ff;
+  --accent-foreground: #1f63d6;
+  --destructive: #e2414f;
+  --border: rgb(40 70 160 / 0.12);
+  --input: rgb(40 70 160 / 0.18);
+  --ring: #2878f0;
+  --radius: 0.75rem;
+}
+
+@property --aura-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+@keyframes aura-spin {
+  to { --aura-angle: 360deg; }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    color-scheme: light;
+    -webkit-tap-highlight-color: transparent;
+    text-rendering: optimizeLegibility;
+    touch-action: manipulation;
+    background: var(--color-canvas);
+  }
+  @media (pointer: fine) {
+    html {
+      overscroll-behavior: none;
+    }
+  }
+  body {
+    @apply bg-canvas font-sans text-ink antialiased;
+    min-height: 100dvh;
+    font-feature-settings: 'ss01', 'cv11';
+  }
+  ::selection {
+    background: rgb(26 115 232 / 0.18);
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-brand);
+    outline-offset: 2px;
+  }
+  button:not(:disabled),
+  [role='button']:not([aria-disabled='true']),
+  summary {
+    cursor: pointer;
+  }
+  input,
+  textarea {
+    font: inherit;
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  /* exact glyphs for codes and snippets: no '=>' → '⇒' ligatures in a copy tool */
+  .font-mono,
+  code,
+  pre,
+  kbd {
+    font-variant-ligatures: none;
+    font-feature-settings: 'liga' 0, 'calt' 0;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(15 23 42 / 0.18) transparent;
+  }
+}
+
+@layer components {
+  /* the one decorative moment: a still, barely-there light pool behind the lobby */
+  .lobby-aura {
+    background:
+      radial-gradient(60% 45% at 50% 0%, rgb(26 115 232 / 0.1), transparent 70%),
+      radial-gradient(40% 30% at 85% 8%, rgb(5 150 105 / 0.05), transparent 70%),
+      radial-gradient(45% 35% at 12% 12%, rgb(99 102 241 / 0.06), transparent 70%);
+  }
+  .frost {
+    background: rgb(244 247 251 / 0.78);
+    backdrop-filter: saturate(1.6) blur(14px);
+    -webkit-backdrop-filter: saturate(1.6) blur(14px);
+  }
+  /* frosted liquid glass: translucent white, strong blur, specular top edge */
+  .liquid-glass {
+    background: rgb(255 255 255 / 0.86);
+    backdrop-filter: saturate(1.7) blur(24px);
+    -webkit-backdrop-filter: saturate(1.7) blur(24px);
+    --tw-inset-shadow: inset 0 1px 0 rgb(255 255 255 / 0.95);
+  }
+  /* ---------- landing: the device artwork floats and its ribbon drifts, slowly ---------- */
+  .landing-float {
+    animation: landing-float 9s ease-in-out infinite alternate;
+  }
+  @keyframes landing-float {
+    from { translate: 0 0; }
+    to { translate: 0 -7px; }
+  }
+  /* the wave artwork flows: drift, swell and a slight shear, out of phase across two copies */
+  .landing-wave {
+    animation: landing-wave 14s ease-in-out infinite alternate;
+    transform-origin: 50% 50%;
+  }
+  @keyframes landing-wave {
+    0% { transform: translate3d(-2.5%, 0, 0) scaleY(1) skewX(0deg); }
+    50% { transform: translate3d(0, -10px, 0) scaleY(1.08) skewX(-3deg); }
+    100% { transform: translate3d(2.5%, 4px, 0) scaleY(0.96) skewX(2deg); }
+  }
+  .landing-wave-2 {
+    animation: landing-wave-2 19s ease-in-out infinite alternate;
+  }
+  @keyframes landing-wave-2 {
+    0% { transform: scaleX(-1) translate3d(2%, 6px, 0) scaleY(0.94); }
+    100% { transform: scaleX(-1) translate3d(-3%, -8px, 0) scaleY(1.1); }
+  }
+  /* light runs along the ribbon: a short dash travels the normalised path (pathLength 1000) */
+  .ribbon-comet {
+    stroke-dasharray: 140 1860;
+    stroke-dashoffset: 140;
+    animation: ribbon-comet 4.2s cubic-bezier(0.45, 0, 0.35, 1) infinite;
+  }
+  .ribbon-comet-late {
+    stroke-dasharray: 90 1910;
+    animation-delay: 2.1s;
+  }
+  @keyframes ribbon-comet {
+    0% { stroke-dashoffset: 140; opacity: 0; }
+    12% { opacity: 1; }
+    82% { opacity: 1; }
+    100% { stroke-dashoffset: -1000; opacity: 0; }
+  }
+  /* a slow sheen across the artwork, masked by the PNG's own alpha */
+  .landing-sheen {
+    background: linear-gradient(105deg, transparent 35%, rgb(255 255 255 / 0.9) 50%, transparent 65%) no-repeat;
+    background-size: 250% 100%;
+    -webkit-mask: url('/assets/hero-devices.png') center / 100% 100% no-repeat;
+    mask: url('/assets/hero-devices.png') center / 100% 100% no-repeat;
+    animation: landing-sheen 7s ease-in-out infinite;
+  }
+  @keyframes landing-sheen {
+    0%, 15% { background-position: 120% 0; }
+    85%, 100% { background-position: -20% 0; }
+  }
+  /* chips float on their own rhythm */
+  .chip-bob { animation: chip-bob 5.5s ease-in-out infinite alternate; }
+  .chip-bob-2 { animation-duration: 6.5s; animation-delay: -2s; }
+  .chip-bob-3 { animation-duration: 6s; animation-delay: -4s; }
+  @keyframes chip-bob {
+    from { translate: -50% -50%; }
+    to { translate: -50% calc(-50% - 5px); }
+  }
+  /* background waves breathe behind every screen */
+  .bg-drift {
+    animation: bg-drift 26s ease-in-out infinite alternate;
+    transform-origin: 50% 100%;
+    will-change: transform;
+  }
+  @keyframes bg-drift {
+    from { transform: scale(1.02) translate3d(-1%, 0, 0); }
+    to { transform: scale(1.08) translate3d(1.2%, -1.2%, 0); }
+  }
+
+  /* ---------- composer aura: a soft multi-blue halo while focused / receiving ---------- */
+  .aura {
+    position: relative;
+  }
+  .aura::before,
+  .aura::after {
+    content: '';
+    position: absolute;
+    border-radius: inherit;
+    pointer-events: none;
+    background: conic-gradient(from var(--aura-angle), #1a73e8, #6366f1, #38bdf8, #a5b4fc, #1a73e8);
+    opacity: 0;
+    transition: opacity 0.45s ease;
+    animation: aura-spin 6s linear infinite;
+  }
+  /* crisp gradient rim (masked to the border) */
+  .aura::before {
+    inset: -1.5px;
+    padding: 1.5px;
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
+  /* whisper-soft glow behind the surface */
+  .aura::after {
+    inset: -5px;
+    z-index: -1;
+    filter: blur(14px);
+  }
+  .aura[data-aura='on']::before {
+    opacity: 0.9;
+  }
+  .aura[data-aura='on']::after {
+    opacity: 0.32;
+  }
+
+  /* ---------- status: radar while waiting, a burst when items move ---------- */
+  .radar-dot {
+    position: relative;
+  }
+  .radar-dot::before,
+  .radar-dot::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    border: 1.5px solid var(--color-caution-dot);
+    animation: radar 2.2s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
+  }
+  .radar-dot::after {
+    animation-delay: 1.1s;
+  }
+  @keyframes radar {
+    from { transform: scale(1); opacity: 0.7; }
+    to { transform: scale(3.4); opacity: 0; }
+  }
+  .live-burst {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: rgb(5 150 105 / 0.45);
+    animation: live-burst 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+    pointer-events: none;
+  }
+  @keyframes live-burst {
+    from { transform: scale(1); opacity: 0.9; }
+    to { transform: scale(5); opacity: 0; }
+  }
+
+  /* ---------- cards: a light sheen sweeps across on desktop hover ---------- */
+  @media (pointer: fine) {
+    .card-sheen::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      background: linear-gradient(115deg, transparent 38%, rgb(255 255 255 / 0.5) 50%, transparent 62%) no-repeat;
+      background-size: 260% 100%;
+      background-position: 130% 0;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+    .card-sheen:hover::after {
+      opacity: 1;
+      animation: sheen 0.9s cubic-bezier(0.3, 0.6, 0.2, 1) both;
+    }
+  }
+  @keyframes sheen {
+    from { background-position: 130% 0; }
+    to { background-position: -30% 0; }
+  }
+
+  /* page 2: the lobby's light, barely there */
+  .session-wash {
+    background:
+      radial-gradient(55% 60% at 50% 0%, rgb(26 115 232 / 0.07), transparent 70%),
+      radial-gradient(35% 45% at 88% 0%, rgb(99 102 241 / 0.05), transparent 70%),
+      radial-gradient(35% 45% at 10% 0%, rgb(56 189 248 / 0.05), transparent 70%);
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

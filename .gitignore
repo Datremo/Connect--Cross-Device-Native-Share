@@ -1,0 +1,35 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+dev-dist/
+.vite/
+*.tsbuildinfo
+
+# env / secrets
+.env
+.env.local
+.env.*.local
+
+# deploy
+.vercel/
+
+# coverage / logs
+coverage/
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# local Claude settings (shared CLAUDE.md and .claude/skills are committed)
+.claude/settings.local.json
+
+# local HTTPS dev certs
+certs/
+*.pem
+
+.claude/
+CLAUDE.md
