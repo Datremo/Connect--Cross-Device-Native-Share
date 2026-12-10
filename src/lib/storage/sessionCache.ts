@@ -1,3 +1,4 @@
+import type { Receipt } from '../p2p/protocol'
 import { CACHE_TTL_MS, ENDED_TTL_MS } from '../config'
 import { forgetDevice } from '../p2p/resume'
 import type { ItemMeta } from '../transfers/items'
@@ -22,6 +23,8 @@ export interface CachedState {
   deleted: string[]
   /** epochs this device converged away from (same session, earlier id) */
   aliases?: string[]
+  /** who copied / saved which item */
+  receipts?: Receipt[]
 }
 
 export interface Restored {

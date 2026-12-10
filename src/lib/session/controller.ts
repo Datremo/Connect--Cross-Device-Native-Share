@@ -14,8 +14,9 @@ import {
 import { clearTabSession, normalizePasscode, normalizeRoom, saveTabSession, type Credentials } from '../p2p/credentials'
 import { forgetDevice, rememberDevice } from '../p2p/resume'
 import { detectDevice, loadNickname, saveNickname, type DeviceInfo } from '../p2p/device'
-import { isChunkRequest, isDigestRequest, parseCtl, type CtlMessage, type DeviceProfile } from '../p2p/protocol'
+import { isChunkRequest, isDigestRequest, parseCtl, type CtlMessage, type DeviceProfile, type Receipt, type ReceiptAction } from '../p2p/protocol'
 import { safetyFingerprint, type Fingerprint } from '../p2p/fingerprint'
+import { BulkError, BulkHub, type BulkSource } from '../p2p/bulk'
 import { asChunkReq, asCtl, asDigestReq, asProfile, detectPath, openRoom, type PathKind, type RoomHandles } from '../p2p/room'
 import { sessionTag } from '../storage/crypto'
 import { SessionCache, type CachedState } from '../storage/sessionCache'
@@ -24,6 +25,7 @@ import type { IngestedFolder } from '../transfers/ingest'
 import { chunkCount, classifyText, isImageType, itemTitle, safeBlobType, type FileEntry, type ItemKind, type ItemMeta } from '../transfers/items'
 import { zipFiles } from '../transfers/zip'
 import { chunkDigest, rootDigest, sameDigest } from '../transfers/integrity'
+import { forgetAppClipboard, normalizeClipText } from '../transfers/clipboard'
 import { SaveCancelled, type SaveSink } from '../transfers/streamSave'
 import { Emitter } from '../util/emitter'
 import { fileKey, parseFileKey, randomId } from '../util/ids'
@@ -48,6 +50,18 @@ export interface DeviceView {
   mobile: boolean
   self: boolean
   peers: PeerView[]
+  /** stable per-device accent (dot next to its name) */
+  color: string
+}
+
+/** Who copied / saved an item, for the receipt strip. */
+export interface ReceiptView {
+  userId: string
+  label: string
+  color: string
+  self: boolean
+  action: ReceiptAction
+  at: number
 }
 
 /** A large file being streamed straight to disk (save picker or service-worker download). */
@@ -59,6 +73,10 @@ export interface StreamView {
   etaSec: number | null
   error: string | null
   sink: 'picker' | 'download' | null
+  /** connection the bytes travel over: same network, internet P2P, or a TURN relay */
+  path: PathKind
+  /** 'fast': dedicated binary channel; 'compat': request/response over the control channel */
+  lane: 'fast' | 'compat' | null
 }
 
 export interface FileView {
@@ -96,6 +114,11 @@ export interface ItemView {
   live: boolean
   /** this device sent a large file but no longer holds it (large originals aren't kept across a refresh) */
   orphan: boolean
+  /** sender's current device name ('You' for this device), falling back to the name it sent with */
+  fromLabel: string
+  fromColor: string
+  /** newest first; one per device and action */
+  receipts: ReceiptView[]
 }
 
 export interface SessionIssue {
@@ -163,10 +186,54 @@ interface StreamRec {
   error: string | null
   sink: SaveSink['kind'] | null
   ac: AbortController
+  /** peer the bytes currently come from (for the Direct / Relayed readout) */
+  peer: string | null
+  lane: 'fast' | 'compat' | null
 }
 
 const STREAM_ACTIVE = new Set<StreamView['phase']>(['opening', 'saving', 'verifying'])
 const AUTO_PRELOAD_KEY = 'cb.autopreload'
+
+/** A device that drops and returns within this window (refresh, app switch) gets no left / joined toasts. */
+const LEAVE_GRACE_MS = 12_000
+
+/** Alone and visible this long → rejoin; the gap grows ×1.5 up to the max while nobody answers. */
+const REJOIN_FIRST_MS = 8_000
+const REJOIN_MAX_MS = 60_000
+
+/** UI refresh budget for progress-only changes (speed, %, ETA). */
+const PROGRESS_MS = 180
+/** Streamed saves hand the sink writes of about this size. */
+const WRITE_BATCH = 2 * 1024 * 1024
+
+/** Coalesces sequential chunk writes into larger sink writes (fewer disk / service-worker round trips). */
+class WriteBatcher {
+  private buf: Uint8Array<ArrayBuffer> | null = null
+  private len = 0
+
+  constructor(
+    private readonly sink: (buf: Uint8Array<ArrayBuffer>) => Promise<void>,
+    private readonly size: number,
+  ) {}
+
+  async push(chunk: Uint8Array<ArrayBuffer>): Promise<void> {
+    if (!this.buf && chunk.byteLength >= this.size) return this.sink(chunk)
+    this.buf ??= new Uint8Array(Math.max(this.size, chunk.byteLength))
+    if (this.len + chunk.byteLength > this.buf.byteLength) await this.flush()
+    this.buf ??= new Uint8Array(Math.max(this.size, chunk.byteLength))
+    this.buf.set(chunk, this.len)
+    this.len += chunk.byteLength
+    if (this.len >= this.size) await this.flush()
+  }
+
+  async flush(): Promise<void> {
+    if (!this.buf || this.len === 0) return
+    const out = this.len === this.buf.byteLength ? this.buf : this.buf.slice(0, this.len)
+    this.buf = null
+    this.len = 0
+    await this.sink(out)
+  }
+}
 
 /** Writes chunks to a sink strictly in index order; each put resolves once its chunk is written. */
 class InOrderWriter {
@@ -236,6 +303,8 @@ interface ItemRec {
   zipping: number | null
   version: number
   view: ItemView | null
+  /** `${userId}:${action}` → latest receipt */
+  receipts: Map<string, Receipt>
 }
 
 interface PeerRec {
@@ -263,6 +332,11 @@ export class SessionController extends Emitter {
   private nickname = loadNickname()
 
   private handles: RoomHandles | null = null
+  /** binary fast lane for file bytes (dedicated data channel per peer) */
+  private bulk: BulkHub | null = null
+  private progressTimer: ReturnType<typeof setTimeout> | null = null
+  private labelSig = ''
+  private lastProgressAt = 0
   private unsubs: Unsubscribe[] = []
   private cache: SessionCache | null = null
   private tag = ''
@@ -289,6 +363,12 @@ export class SessionController extends Emitter {
   private eventListeners = new Set<(e: SessionEvent) => void>()
 
   private status: ConnStatus = 'starting'
+  private booted = false
+  private bootedAt = 0
+  private quietReconnect = false
+  /** how long to sit alone before rejoining (grows while nobody answers) */
+  private rejoinGap = REJOIN_FIRST_MS
+  private early: (() => void)[] = []
   private reconnecting = false
   private hadPeers = false
   private lastPeerSeen = 0
@@ -324,16 +404,14 @@ export class SessionController extends Emitter {
   /* ---------------------------- lifecycle ---------------------------- */
 
   async start(opts: StartOptions): Promise<void> {
+    // Join the room right away: Trystero's passcode key derivation and relay discovery
+    // run while the local cache unlocks (its own 600k-round PBKDF2). Peer events that
+    // arrive meanwhile wait in `early` until the feed is restored.
+    this.connect()
     this.tag = await sessionTag(this.room)
     this.endedEpochs = await SessionCache.endedEpochs(this.tag).catch(() => new Set<string>())
     const { cache, restored } = await SessionCache.open(this.tag, this.passcode, opts.discardMismatch)
     this.cache = cache
-    void safetyFingerprint(this.room, this.passcode)
-      .then((fp) => {
-        this.fingerprint = fp
-        this.changed()
-      })
-      .catch(() => undefined)
     if (restored.state) {
       this.epoch = restored.state.epoch
       this.createdAt = restored.state.createdAt
@@ -361,8 +439,8 @@ export class SessionController extends Emitter {
       this.items.set(meta.id, rec)
       this.restoredCount++
     }
+    for (const r of restored.state?.receipts ?? []) this.addReceipt(r)
 
-    this.connect()
     const self = await this.handles!.room.getSelf()
     this.selfUserId = self.userId
 
@@ -374,20 +452,37 @@ export class SessionController extends Emitter {
     window.addEventListener('offline', this.onOffline)
     document.addEventListener('visibilitychange', this.onVisibility)
     this.timers.push(setInterval(this.pingAll, PING_INTERVAL_MS))
-    this.timers.push(setInterval(this.watchdog, 5_000))
+    this.timers.push(setInterval(this.watchdog, 3_000))
+    window.addEventListener('pagehide', this.onPageHide)
+    window.addEventListener('pageshow', this.onPageShow)
     this.status = navigator.onLine ? 'waiting' : 'offline'
+    this.booted = true
+    this.bootedAt = Date.now()
+    for (const fn of this.early.splice(0)) fn()
     this.changed()
+    // the safety code is another 600k-round PBKDF2: derived after the room key and
+    // the cache key, so it never delays connecting
+    setTimeout(() => {
+      if (this.disposed) return
+      void safetyFingerprint(this.room, this.passcode)
+        .then((fp) => {
+          this.fingerprint = fp
+          this.changed()
+        })
+        .catch(() => undefined)
+    }, 1_500)
     // restored complete items make this device a holder at once; wanted fetches resume when peers appear
   }
 
   private connect(): void {
     const h = openRoom(this.room, this.passcode)
     this.handles = h
+    this.bulk = new BulkHub((peerId, key) => this.bulkSource(peerId, key))
     const { room, ctl, chunk, profile } = h
 
     this.unsubs.push(
-      room.onPeerJoin(({ peerId, userId }) => this.onPeerJoin(peerId, userId)),
-      room.onPeerLeave(({ peerId }) => this.onPeerLeave(peerId)),
+      room.onPeerJoin(({ peerId, userId }) => this.afterBoot(() => this.onPeerJoin(peerId, userId))),
+      room.onPeerLeave(({ peerId }) => this.afterBoot(() => this.onPeerLeave(peerId))),
       room.onError((err) => {
         if (err.code === 'decrypt-failed') this.lastDecryptFail = Date.now()
         else if (err.code === 'peer-connect-failed') this.lastConnectFail = Date.now()
@@ -396,16 +491,47 @@ export class SessionController extends Emitter {
       }),
       ctl.onMessage((data, ctx) => {
         const msg = parseCtl(data)
-        if (msg) this.onCtl(msg, ctx.peerId, ctx.userId)
+        if (msg) this.afterBoot(() => this.onCtl(msg, ctx.peerId, ctx.userId))
       }),
       chunk.onRequest(async (data, ctx) => this.serveChunk(data, ctx.userId)),
       h.digest.onRequest(async (data) => this.serveDigest(data)),
       profile.onChange((_value, ctx) => {
-        if (!ctx.self && !ctx.removed) this.announceDevice(ctx.userId)
-        this.changed()
+        this.afterBoot(() => {
+          if (!ctx.self && !ctx.removed) this.announceDevice(ctx.userId)
+          this.changed()
+        })
       }),
     )
     void profile.set(asProfile(this.profileValue()))
+  }
+
+  /** Runs `fn` now, or once start() has restored the feed (events from the early join). */
+  private afterBoot(fn: () => void): void {
+    if (this.booted) fn()
+    else if (!this.disposed) this.early.push(fn)
+  }
+
+  /**
+   * The page is going away (tab closed, app swiped away, navigation). Mobile browsers
+   * often skip `beforeunload`, where Trystero says goodbye, so leave here: the other
+   * devices drop this one at once instead of waiting for ICE to time out, and meet the
+   * reopened tab as a fresh peer.
+   */
+  private onPageHide = (e: PageTransitionEvent) => {
+    if (this.disposed || !this.handles) return
+    if (e.persisted) {
+      // into the back/forward cache: leave now, rejoin on pageshow
+      void this.disconnect()
+      return
+    }
+    void this.handles.room.leave().catch(() => undefined)
+  }
+
+  private onPageShow = (e: PageTransitionEvent) => {
+    if (e.persisted && !this.disposed && !this.handles) {
+      this.connect()
+      this.changed()
+    }
   }
 
   private profileValue(): DeviceProfile {
@@ -421,6 +547,8 @@ export class SessionController extends Emitter {
     for (const u of this.unsubs.splice(0)) u()
     const h = this.handles
     this.handles = null
+    this.bulk?.close()
+    this.bulk = null
     this.peers.clear()
     this.holders.clear()
     this.inflight.clear()
@@ -428,9 +556,10 @@ export class SessionController extends Emitter {
   }
 
   /** Leave + rejoin with the same identity. Used after Android backgrounding / network changes. */
-  async reconnect(): Promise<void> {
+  async reconnect(quiet = false): Promise<void> {
     if (this.reconnecting || this.disposed || !this.handles) return
     this.reconnecting = true
+    this.quietReconnect = quiet
     this.lastReconnect = Date.now()
     this.changed()
     try {
@@ -453,18 +582,40 @@ export class SessionController extends Emitter {
     // the installed app's 24 h "stay signed in" window counts from last use
     if (document.visibilityState === 'hidden') void rememberDevice({ room: this.room, key: this.passcode })
     if (document.visibilityState !== 'visible') return
-    // Android drops data channels while backgrounded: check shortly after resuming
-    setTimeout(() => {
-      if (!this.disposed && this.hadPeers && this.peers.size === 0) void this.reconnect()
-      else this.pingAll()
-    }, 1_500)
+    // Android drops data channels while backgrounded, and a dead connection still
+    // counts as a peer until ICE gives up (often 15–30 s). Probe instead of waiting.
+    void this.probePeers()
+  }
+
+  /** Pings every peer; if none answers within 2.5 s (or none is left), rejoin at once. */
+  private async probePeers(): Promise<void> {
+    const h = this.handles
+    if (this.disposed || !h || this.reconnecting || !navigator.onLine) return
+    if (this.peers.size === 0) {
+      if (this.hadPeers && Date.now() - this.lastReconnect > 4_000) void this.reconnect()
+      return
+    }
+    const alive = await Promise.all([...this.peers.keys()].map((id) => withTimeout(h.room.ping(id), 2_500).then((ms) => typeof ms === 'number', () => false)))
+    if (this.disposed || h !== this.handles) return
+    // bytes still moving prove the link is up even if a ping queued behind them
+    const moving = this.activeTransfers() > 0 && Date.now() - this.lastProgressAt < 3_000
+    if (alive.some(Boolean) || moving) this.pingAll()
+    else void this.reconnect()
   }
 
   private watchdog = () => {
     if (this.disposed || document.visibilityState !== 'visible' || !navigator.onLine) return
     const now = Date.now()
-    if (this.hadPeers && this.peers.size === 0 && now - this.lastPeerSeen > 20_000 && now - this.lastReconnect > 30_000) {
-      void this.reconnect()
+    if (this.peers.size > 0) {
+      this.rejoinGap = REJOIN_FIRST_MS
+    } else if (this.booted && !this.reconnecting && now - Math.max(this.lastPeerSeen, this.lastReconnect, this.bootedAt) > this.rejoinGap) {
+      // Alone while visible. After its first few quick announcements Trystero only
+      // re-announces every 60 s, so a device that missed them (it was backgrounded,
+      // or a relay hiccuped) could wait a minute. Rejoining restarts the quick
+      // announcements; the room key is cached, so it costs no new PBKDF2.
+      this.rejoinGap = Math.min(this.rejoinGap * 1.5, REJOIN_MAX_MS)
+      // a device that is simply alone keeps saying "Waiting"; one that lost its peers shows the rejoin
+      void this.reconnect(!(this.hadPeers && now - this.lastPeerSeen < 25_000))
     }
     this.updateWakeLock()
   }
@@ -474,6 +625,7 @@ export class SessionController extends Emitter {
     if (!h || document.visibilityState !== 'visible') return
     const conns = h.room.getPeers()
     for (const [peerId, p] of this.peers) {
+      this.bulk?.attach(peerId, conns[peerId]?.connection ?? null)
       void withTimeout(h.room.ping(peerId), 5_000)
         .then((ms) => {
           p.latency = typeof ms === 'number' ? Math.round(ms) : null
@@ -498,6 +650,7 @@ export class SessionController extends Emitter {
     this.lastDecryptFail = 0
     this.lastConnectFail = 0
     this.sendTo(peerId, this.helloMessage())
+    this.bulk?.attach(peerId, this.handles?.room.getPeers()[peerId]?.connection ?? null)
     // announce once the device's signed profile arrives (or after a grace period)
     if (userId !== this.selfUserId) setTimeout(() => this.announceDevice(userId), 3_000)
     setTimeout(this.pingAll, 1_200)
@@ -506,12 +659,20 @@ export class SessionController extends Emitter {
 
   private onPeerLeave(peerId: string): void {
     const p = this.peers.get(peerId)
+    const label = p ? this.displayLabel(p.userId) : '' // before the peer is gone from the device list
     this.peers.delete(peerId)
     this.inflight.delete(peerId)
+    this.bulk?.drop(peerId)
     for (const set of this.holders.values()) set.delete(peerId)
     this.lastPeerSeen = Date.now()
-    if (p && p.userId !== this.selfUserId && ![...this.peers.values()].some((q) => q.userId === p.userId)) {
-      if (this.announced.delete(p.userId)) this.emitEvent({ type: 'device-left', label: this.labelFor(p.userId) })
+    if (p && p.userId !== this.selfUserId && ![...this.peers.values()].some((q) => q.userId === p.userId) && this.announced.has(p.userId)) {
+      // A refresh or a quick app switch comes back within seconds as a new peer of the
+      // same device: only say it left if it stays away (and then no "connected" either).
+      const uid = p.userId
+      setTimeout(() => {
+        if (this.disposed || [...this.peers.values()].some((q) => q.userId === uid)) return
+        if (this.announced.delete(uid)) this.emitEvent({ type: 'device-left', label })
+      }, LEAVE_GRACE_MS)
     }
     this.changed()
   }
@@ -522,7 +683,12 @@ export class SessionController extends Emitter {
     if (this.disposed || userId === this.selfUserId || this.announced.has(userId)) return
     if (![...this.peers.values()].some((p) => p.userId === userId)) return
     this.announced.add(userId)
-    this.emitEvent({ type: 'device-joined', label: this.labelFor(userId) })
+    this.emitEvent({ type: 'device-joined', label: this.displayLabel(userId) })
+  }
+
+  /** The name the UI shows for a device (nickname, numbered when two share one). */
+  private displayLabel(userId: string): string {
+    return this.getSnapshot().devices.find((d) => d.userId === userId)?.label ?? this.labelFor(userId)
   }
 
   private labelFor(userId: string): string {
@@ -552,6 +718,7 @@ export class SessionController extends Emitter {
       deleted: [...this.deleted],
       have,
       ended: [...this.endedEpochs].slice(-32),
+      receipts: this.allReceipts(),
     }
   }
 
@@ -625,7 +792,10 @@ export class SessionController extends Emitter {
           this.insertRemote(this.restamp(m))
           added++
         }
-        if (added) this.scheduleSave()
+        let merged = 0
+        for (const r of msg.receipts) if (this.addReceipt(r)) merged++
+        if (added || merged) this.scheduleSave()
+        if (merged) this.changed()
         this.autoFetchSweep()
         break
       }
@@ -655,7 +825,63 @@ export class SessionController extends Emitter {
           void this.teardown(this.labelFor(userId))
         }
         break
+      case 'receipt':
+        // the device is the authenticated sender, never a claim inside the message
+        if (this.addReceipt({ itemId: msg.itemId, userId, name: msg.name, action: msg.action, at: msg.at })) {
+          this.scheduleSave()
+          this.changed()
+        }
+        break
     }
+  }
+
+  /* ---------------------------- receipts ---------------------------- */
+
+  /** Keeps the latest receipt per (item, device, action). True if it changed anything. */
+  private addReceipt(r: Receipt): boolean {
+    const rec = this.items.get(r.itemId)
+    if (!rec) return false
+    const k = `${r.userId}:${r.action}`
+    const cur = rec.receipts.get(k)
+    if (cur && cur.at >= r.at) return false
+    rec.receipts.set(k, r)
+    this.touch(rec)
+    return true
+  }
+
+  private allReceipts(): Receipt[] {
+    const out: Receipt[] = []
+    for (const rec of this.items.values()) out.push(...rec.receipts.values())
+    return out.slice(-5000)
+  }
+
+  /** This device copied / saved an item: record it and tell every device. */
+  markReceipt(itemId: string, action: ReceiptAction): void {
+    if (this.disposed || !this.selfUserId || !this.items.has(itemId)) return
+    const name = (this.nickname || this.device.label).slice(0, 48)
+    const at = Date.now()
+    if (!this.addReceipt({ itemId, userId: this.selfUserId, name, action, at })) return
+    this.sendTo(null, { t: 'receipt', itemId, action, at, name })
+    this.scheduleSave()
+    this.changed()
+  }
+
+  /**
+   * Id of a text item whose content equals `text` (normalised), or null. With
+   * `latestOnly`, only the newest item in the feed counts.
+   */
+  findText(text: string, latestOnly = false): string | null {
+    const want = normalizeClipText(text)
+    if (!want) return null
+    let newest: ItemRec | null = null
+    for (const rec of this.items.values()) {
+      if (latestOnly) {
+        if (!newest || rec.meta.createdAt > newest.meta.createdAt) newest = rec
+        continue
+      }
+      if (rec.meta.kind === 'text' && normalizeClipText(rec.meta.text ?? '') === want) return rec.meta.id
+    }
+    return newest && newest.meta.kind === 'text' && normalizeClipText(newest.meta.text ?? '') === want ? newest.meta.id : null
   }
 
   private markHave(peerId: string, userId: string, keys: string[]): void {
@@ -684,6 +910,7 @@ export class SessionController extends Emitter {
       zipping: null,
       version: 0,
       view: null,
+      receipts: new Map(),
       files: meta.files.map((entry, idx) => {
         const src = sources?.[idx] ?? null
         const all = src ? new Set(Array.from({ length: entry.chunks }, (_, i) => i)) : new Set<number>()
@@ -862,6 +1089,8 @@ export class SessionController extends Emitter {
     f.error = null
     const run = async () => {
       f.parts ??= new Array<Blob | undefined>(f.entry.chunks)
+      this.updateWakeLock()
+      await this.bulkFetch(f)
       const missing: number[] = []
       for (let i = 0; i < f.entry.chunks; i++) if (!f.got.has(i)) missing.push(i)
       let cursor = 0
@@ -871,7 +1100,6 @@ export class SessionController extends Emitter {
           await this.pullChunk(f, i)
         }
       }
-      this.updateWakeLock()
       await Promise.all(Array.from({ length: Math.min(PULL_WINDOW, missing.length) }, lane))
       await this.assemble(f)
       this.sendTo(null, { t: 'have', keys: [f.key] })
@@ -983,11 +1211,165 @@ export class SessionController extends Emitter {
   private async pullChunk(f: FileRec, i: number): Promise<void> {
     const buf = await this.requestChunk(f, i, this.abort.signal)
     if (!this.items.has(f.itemId)) throw new Error('cancelled')
+    this.storeChunk(f, i, buf)
+  }
+
+  /** A received chunk of a cached (non-live) file: kept in memory, persisted encrypted in the background. */
+  private storeChunk(f: FileRec, i: number, buf: ArrayBuffer): void {
+    if (f.got.has(i)) return
     f.parts ??= new Array<Blob | undefined>(f.entry.chunks)
     f.parts[i] = new Blob([buf])
     f.got.add(i)
-    this.touchFile(f)
+    this.progressed(f)
     void this.cache?.putChunk(f.key, i, buf).then((ok) => ok && f.stored.add(i))
+  }
+
+  /* ---------------------------- fast lane ---------------------------- */
+
+  /**
+   * Streams a file over the binary fast lane from a holder that supports it, resuming
+   * from `from()` after a drop (up to three attempts). Returns the holder's SHA-256
+   * root, or null when no fast lane is available or it keeps failing: the caller then
+   * finishes over the request/response path. Consumer errors (disk) are rethrown.
+   */
+  private async bulkPull(
+    f: FileRec,
+    from: () => number,
+    consume: (i: number, buf: Uint8Array<ArrayBuffer>) => Promise<void>,
+    signal: AbortSignal,
+    onPeer?: (peerId: string) => void,
+  ): Promise<Uint8Array | null> {
+    for (let failures = 0; failures < 3; ) {
+      if (this.disposed || signal.aborted || !this.items.has(f.itemId)) throw new Error('cancelled')
+      const peerId = await this.bulkHolder(f.key)
+      if (!peerId || !this.bulk) return null
+      onPeer?.(peerId)
+      const start = from()
+      this.inflight.set(peerId, (this.inflight.get(peerId) ?? 0) + 1)
+      try {
+        return await this.bulk.pull(peerId, {
+          key: f.key,
+          start,
+          chunks: f.entry.chunks,
+          chunkBytes: (i) => expectedChunkBytes(f, i),
+          consume,
+          signal,
+        })
+      } catch (e) {
+        if (this.disposed || signal.aborted) throw new Error('cancelled', { cause: e })
+        if (!(e instanceof BulkError)) throw e
+        failures += from() > start ? 1 : 2 // no progress at all: give up on the lane sooner
+      } finally {
+        this.inflight.set(peerId, Math.max(0, (this.inflight.get(peerId) ?? 1) - 1))
+      }
+    }
+    return null
+  }
+
+  /** A holder of `key` with a confirmed fast lane (waiting briefly for a fresh one). */
+  private async bulkHolder(key: string): Promise<string | null> {
+    const set = this.holders.get(key)
+    const bulk = this.bulk
+    if (!set || !bulk) return null
+    const live = [...set].filter((p) => this.peers.has(p))
+    const ready = live.find((p) => bulk.ready(p))
+    if (ready) return ready
+    for (const p of live) if (await bulk.whenReady(p, 2_500)) return p
+    return null
+  }
+
+  /** Cached fetch over the fast lane: every chunk still missing, in one pipelined stream. */
+  private async bulkFetch(f: FileRec): Promise<void> {
+    const n = f.entry.chunks
+    let pos = 0
+    const from = () => {
+      while (pos < n && f.got.has(pos)) pos++
+      return pos
+    }
+    if (from() >= n) return
+    await this.bulkPull(
+      f,
+      from,
+      async (i, buf) => {
+        if (!this.items.has(f.itemId)) throw new Error('cancelled')
+        pos = Math.max(pos, i + 1)
+        this.storeChunk(f, i, buf.buffer)
+      },
+      this.abort.signal,
+    )
+  }
+
+  /** Adapts a complete local file to what the fast lane streams to `peerId`. */
+  private bulkSource(peerId: string, key: string): BulkSource | null {
+    const parsed = parseFileKey(key)
+    const rec = parsed ? this.items.get(parsed.itemId) : undefined
+    const f = parsed ? rec?.files[parsed.fileIdx] : undefined
+    const peer = this.peers.get(peerId)
+    if (!rec || !f || !f.complete || !peer) return null
+    return {
+      chunks: f.entry.chunks,
+      chunkBytes: (i) => expectedChunkBytes(f, i),
+      read: async (first, count) => {
+        const sizes = Array.from({ length: count }, (_, k) => expectedChunkBytes(f, first + k))
+        if (f.blob) {
+          // one read for the whole block, split into chunk views
+          const from = first * f.chunkSize
+          const all = await f.blob.slice(from, from + sizes.reduce((a, b) => a + b, 0)).arrayBuffer()
+          let off = 0
+          return sizes.map((len) => {
+            const v = new Uint8Array(all, off, len)
+            off += len
+            return v
+          })
+        }
+        const out: Uint8Array<ArrayBuffer>[] = []
+        for (let k = 0; k < count; k++) {
+          const buf = await this.readChunk(f, first + k)
+          if (!buf) throw new Error('not available')
+          out.push(new Uint8Array(buf))
+        }
+        return out
+      },
+      // digests computed while streaming, so a large original is read once, not twice
+      root: async (fresh) => {
+        if (f.root) return f.root
+        const all = fresh.slice()
+        for (let i = 0; i < f.entry.chunks; i++) {
+          if (all[i]) continue
+          const buf = await this.readChunk(f, i)
+          if (!buf) throw new Error('not available')
+          all[i] = await chunkDigest(buf)
+        }
+        const root = await rootDigest(all)
+        f.root ??= Promise.resolve(root)
+        return root
+      },
+      onSent: (bytes) => {
+        this.lastServeAt = Date.now()
+        rec.served.set(peer.userId, (rec.served.get(peer.userId) ?? 0) + bytes)
+        this.touch(rec)
+        this.progressTick()
+      },
+    }
+  }
+
+  /** Progress-only change: the card is refreshed, the UI re-renders at most every ~180 ms. */
+  private progressed(f: FileRec): void {
+    const rec = this.items.get(f.itemId)
+    if (rec) this.touch(rec)
+    this.progressTick()
+  }
+
+  private progressTick(): void {
+    if (this.progressTimer) return
+    const wait = Math.max(0, PROGRESS_MS - (Date.now() - this.lastProgressAt))
+    this.progressTimer = setTimeout(() => {
+      this.progressTimer = null
+      this.lastProgressAt = Date.now()
+      if (this.disposed) return
+      this.updateWakeLock()
+      this.changed()
+    }, wait)
   }
 
   /* ---------------------------- streamed saves (large files) ---------------------------- */
@@ -1006,7 +1388,7 @@ export class SessionController extends Emitter {
       void sinkP.then((sk) => sk.abort('duplicate')).catch(() => undefined)
       return 'cancelled'
     }
-    const st: StreamRec = { phase: 'opening', written: 0, startedAt: Date.now(), samples: [], error: null, sink: null, ac: new AbortController() }
+    const st: StreamRec = { phase: 'opening', written: 0, startedAt: Date.now(), samples: [], error: null, sink: null, ac: new AbortController(), peer: null, lane: null }
     f.stream = st
     this.touchFile(f)
     this.updateWakeLock()
@@ -1022,38 +1404,73 @@ export class SessionController extends Emitter {
       const signal = anySignal(this.abort.signal, st.ac.signal)
       const n = f.entry.chunks
       const digests = new Array<Uint8Array | undefined>(n)
+      // chunks are coalesced into ~2 MiB disk writes (one sink round trip each, not one per chunk)
+      const batch = new WriteBatcher((buf) => sink!.write(buf), WRITE_BATCH)
       const writer = new InOrderWriter(
-        (buf) => sink!.write(buf),
+        (buf) => batch.push(buf),
         (bytes) => {
           st.written += bytes
           const now = Date.now()
-          st.samples.push([now, st.written])
+          const last = st.samples[st.samples.length - 1]
+          if (!last || now - last[0] >= 100) st.samples.push([now, st.written])
           while (st.samples.length > 2 && now - st.samples[0]![0] > 4_000) st.samples.shift()
-          this.touchFile(f)
+          this.progressed(f)
         },
       )
-      let cursor = 0
-      const lane = async () => {
-        while (cursor < n) {
-          if (signal.aborted) throw new SaveCancelled()
-          const i = cursor++
-          const buf = (f.got.has(i) ? await this.readChunk(f, i) : null) ?? (await this.requestChunk(f, i, signal))
-          if (buf.byteLength !== expectedChunkBytes(f, i)) throw new Error('A piece arrived with the wrong size, so the file was discarded.')
-          digests[i] = await chunkDigest(buf)
-          await writer.put(i, new Uint8Array(buf))
+      const watchPath = (peerId: string) => {
+        if (st.peer === peerId) return
+        st.peer = peerId
+        const p = this.peers.get(peerId)
+        const pc = this.handles?.room.getPeers()[peerId]?.connection ?? null
+        if (p) void detectPath(pc).then((path) => {
+          if (path !== 'unknown') p.path = path
+          this.progressed(f)
+        })
+      }
+      // 1) fast lane: one pipelined stream; hashing runs alongside the write
+      st.lane = 'fast'
+      let theirs: Uint8Array | null = await this.bulkPull(
+        f,
+        () => writer.position,
+        async (i, buf) => {
+          if (i < writer.position) return // already written before a resume
+          const d = chunkDigest(buf.buffer) // copies the bytes now: safe even if the sink transfers them
+          await writer.put(i, buf)
+          digests[i] = await d
+        },
+        signal,
+        watchPath,
+      )
+      // 2) compatibility path: request/response sliding window for whatever is left
+      if (!theirs) {
+        st.lane = 'compat'
+        const first = this.pickHolder(f.key, new Set())
+        if (first) watchPath(first)
+        this.progressed(f)
+        let cursor = writer.position
+        const lane = async () => {
+          while (cursor < n) {
+            if (signal.aborted) throw new SaveCancelled()
+            const i = cursor++
+            const buf = (f.got.has(i) ? await this.readChunk(f, i) : null) ?? (await this.requestChunk(f, i, signal))
+            if (buf.byteLength !== expectedChunkBytes(f, i)) throw new Error('A piece arrived with the wrong size, so the file was discarded.')
+            digests[i] = await chunkDigest(buf)
+            await writer.put(i, new Uint8Array(buf))
+          }
+        }
+        try {
+          await Promise.all(Array.from({ length: Math.min(PULL_WINDOW, n - cursor) }, lane))
+        } catch (e) {
+          st.ac.abort() // stop the other lanes
+          throw e
         }
       }
-      try {
-        await Promise.all(Array.from({ length: Math.min(PULL_WINDOW, n) }, lane))
-      } catch (e) {
-        st.ac.abort() // stop the other lanes
-        throw e
-      }
+      await batch.flush()
       if (writer.position !== n || st.written !== f.entry.size) throw new Error('The file arrived incomplete, so it was discarded.')
       st.phase = 'verifying'
       this.touchFile(f)
       const mine = await rootDigest(digests)
-      const theirs = await this.requestRoot(f, signal)
+      theirs ??= await this.requestRoot(f, signal)
       if (!sameDigest(mine, theirs)) throw new Error('Integrity check failed, so the file was discarded. Try again.')
       await sink.close()
       st.phase = 'done'
@@ -1164,8 +1581,7 @@ export class SessionController extends Emitter {
     this.lastServeAt = Date.now()
     rec.served.set(userId, (rec.served.get(userId) ?? 0) + buf.byteLength)
     this.touch(rec)
-    this.changed()
-    this.updateWakeLock()
+    this.progressTick()
     return buf
   }
 
@@ -1267,9 +1683,12 @@ export class SessionController extends Emitter {
     this.abort.abort()
     for (const t of this.timers.splice(0)) clearInterval(t)
     if (this.saveTimer) clearTimeout(this.saveTimer)
+    if (this.progressTimer) clearTimeout(this.progressTimer)
     window.removeEventListener('online', this.onOnline)
     window.removeEventListener('offline', this.onOffline)
     document.removeEventListener('visibilitychange', this.onVisibility)
+    window.removeEventListener('pagehide', this.onPageHide)
+    window.removeEventListener('pageshow', this.onPageShow)
     for (const w of [...this.holderWaiters]) w()
     await this.disconnect()
     // wipe in-memory state
@@ -1289,6 +1708,10 @@ export class SessionController extends Emitter {
     await this.endedWrites
     if (by !== null) for (const e of epochs) await SessionCache.recordEnded(this.tag, e).catch(() => undefined)
     clearTabSession()
+    forgetAppClipboard()
+    // the nickname is part of this session's identity: gone with it
+    saveNickname('')
+    this.nickname = ''
     await forgetDevice()
     await clearUserIdentity(APP_ID).catch(() => undefined)
     this.epoch = null
@@ -1308,6 +1731,8 @@ export class SessionController extends Emitter {
     window.removeEventListener('online', this.onOnline)
     window.removeEventListener('offline', this.onOffline)
     document.removeEventListener('visibilitychange', this.onVisibility)
+    window.removeEventListener('pagehide', this.onPageHide)
+    window.removeEventListener('pageshow', this.onPageShow)
     await this.disconnect()
   }
 
@@ -1323,6 +1748,7 @@ export class SessionController extends Emitter {
         createdAt: this.createdAt,
         deleted: [...this.deleted].slice(-5000),
         aliases: [...this.aliases].slice(-16),
+        receipts: this.allReceipts(),
       }
       void this.cache.saveState(state)
     }, 250)
@@ -1378,11 +1804,25 @@ export class SessionController extends Emitter {
         mobile: self ? this.device.mobile : prof?.mobile === true,
         self,
         peers,
+        color: deviceColor(userId),
       }
     }
     if (selfId) devices.push(mkDevice(selfId, byUser.get(selfId) ?? [], true))
     for (const [userId, peers] of byUser) if (userId !== selfId) devices.push(mkDevice(userId, peers, false))
-    const labelOf = (uid: string) => devices.find((d) => d.userId === uid)?.label ?? 'Device'
+    // identical names (two "Windows PC"s) are numbered in userId order, the same on every device
+    const byLabel = new Map<string, DeviceView[]>()
+    for (const d of devices) byLabel.set(d.label, [...(byLabel.get(d.label) ?? []), d])
+    for (const group of byLabel.values()) {
+      if (group.length < 2) continue
+      group.sort((a, b) => (a.userId < b.userId ? -1 : 1)).forEach((d, i) => i > 0 && (d.label = `${d.label} ${i + 1}`))
+    }
+    const labelOf = (uid: string): string | undefined => devices.find((d) => d.userId === uid)?.label
+    // cards show live device names: a rename or a new duplicate refreshes them all
+    const labelSig = devices.map((d) => `${d.userId}=${d.label}`).join('|')
+    if (labelSig !== this.labelSig) {
+      this.labelSig = labelSig
+      for (const rec of this.items.values()) rec.view = null
+    }
 
     const items: ItemView[] = []
     for (const rec of this.items.values()) {
@@ -1414,7 +1854,7 @@ export class SessionController extends Emitter {
     let status: ConnStatus = this.status
     if (status !== 'ended') {
       if (!navigator.onLine) status = 'offline'
-      else if (this.reconnecting) status = 'reconnecting'
+      else if (this.reconnecting && !this.quietReconnect) status = 'reconnecting'
       else if (!selfId) status = 'starting'
       else if (this.peers.size > 0) status = 'live'
       else if (this.hadPeers && now - this.lastPeerSeen < 25_000) status = 'reconnecting'
@@ -1444,7 +1884,7 @@ export class SessionController extends Emitter {
   private buildItemView(
     rec: ItemRec,
     selfId: string | null,
-    labelOf: (uid: string) => string,
+    labelOf: (uid: string) => string | undefined,
   ): ItemView {
     const files: FileView[] = rec.files.map((f) => ({
       key: f.key,
@@ -1455,7 +1895,7 @@ export class SessionController extends Emitter {
       stalled: f.stalled,
       error: f.error,
       live: isLiveSize(f.entry.size),
-      stream: f.stream ? streamView(f.stream, f.entry.size) : null,
+      stream: f.stream ? streamView(f.stream, f.entry.size, (f.stream.peer && this.peers.get(f.stream.peer)?.path) || 'unknown') : null,
     }))
     let gotBytes = 0
     for (const f of rec.files) {
@@ -1480,12 +1920,12 @@ export class SessionController extends Emitter {
         const delivered = rec.files.every((f) => keys.has(f.key))
         const served = rec.served.get(uid) ?? 0
         if (delivered || served > 0) {
-          sending.push({ userId: uid, label: labelOf(uid), progress: delivered ? 1 : total ? Math.min(cap, served / total) : 0, delivered })
+          sending.push({ userId: uid, label: labelOf(uid) ?? 'Device', progress: delivered ? 1 : total ? Math.min(cap, served / total) : 0, delivered })
         }
       }
       for (const [uid, served] of rec.served) {
         if (uid !== selfId && !sending.some((s) => s.userId === uid)) {
-          sending.push({ userId: uid, label: labelOf(uid), progress: total ? Math.min(cap, served / total) : 0, delivered: false })
+          sending.push({ userId: uid, label: labelOf(uid) ?? 'Device', progress: total ? Math.min(cap, served / total) : 0, delivered: false })
         }
       }
     }
@@ -1501,16 +1941,37 @@ export class SessionController extends Emitter {
       zipping: rec.zipping,
       live: rec.files.some((f) => isLiveSize(f.entry.size)),
       orphan: rec.meta.from.userId === selfId && rec.files.some((f) => !f.complete && isLiveSize(f.entry.size)),
+      fromLabel: rec.meta.from.userId === selfId ? 'You' : (labelOf(rec.meta.from.userId) ?? rec.meta.from.label),
+      fromColor: deviceColor(rec.meta.from.userId),
+      receipts: [...rec.receipts.values()]
+        .sort((a, b) => b.at - a.at)
+        .map((r) => ({
+          userId: r.userId,
+          label: r.userId === selfId ? 'You' : (labelOf(r.userId) ?? r.name),
+          color: deviceColor(r.userId),
+          self: r.userId === selfId,
+          action: r.action,
+          at: r.at,
+        })),
     }
   }
 }
 
-function streamView(st: StreamRec, total: number): StreamView {
+const DEVICE_COLORS = ['#2878F0', '#16B879', '#875BFF', '#F08A24', '#E0457B', '#0E9FB8', '#C9A227', '#5B6B8C']
+
+/** Stable accent per device: the same userId gets the same colour on every device. */
+export function deviceColor(userId: string): string {
+  let h = 2166136261
+  for (let i = 0; i < userId.length; i++) h = Math.imul(h ^ userId.charCodeAt(i), 16777619)
+  return DEVICE_COLORS[(h >>> 0) % DEVICE_COLORS.length]!
+}
+
+function streamView(st: StreamRec, total: number, path: PathKind): StreamView {
   let bytesPerSec = 0
   const first = st.samples[0]
   const last = st.samples[st.samples.length - 1]
   if (first && last && last[0] > first[0]) bytesPerSec = ((last[1] - first[1]) * 1000) / (last[0] - first[0])
   else if (st.written && Date.now() > st.startedAt) bytesPerSec = (st.written * 1000) / (Date.now() - st.startedAt)
   const etaSec = bytesPerSec > 0 && st.phase === 'saving' ? Math.max(0, Math.round((total - st.written) / bytesPerSec)) : null
-  return { phase: st.phase, written: st.written, total, bytesPerSec, etaSec, error: st.error, sink: st.sink }
+  return { phase: st.phase, written: st.written, total, bytesPerSec, etaSec, error: st.error, sink: st.sink, path, lane: st.lane }
 }

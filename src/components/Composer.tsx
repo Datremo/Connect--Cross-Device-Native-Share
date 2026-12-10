@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'motion/react'
 import { ArrowUp, Camera, ClipboardPaste, FilePlus2, FolderPlus, Images, Loader2, Sparkles, Zap, type LucideIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { useSession } from '../lib/session/store'
-import { canReadClipboard, readClipboard } from '../lib/transfers/clipboard'
+import { canReadClipboard, clipFingerprint, isAppClipboard, lastSeenClipboard, readClipboard, setLastSeenClipboard } from '../lib/transfers/clipboard'
 import { fromDirectoryInput, supportsDirectoryPicker } from '../lib/transfers/ingest'
 import { useDispatchIngest } from './dispatch'
 import { Button } from './ui/button'
@@ -14,9 +14,6 @@ import { gradientBtn, panel, softBtn } from './look'
 const AUTO_KEY = 'cb.autoread'
 const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.userAgent)
 const MOD = isMac ? '⌘' : 'Ctrl'
-
-const clipSig = (r: { text?: string; files: File[] }) =>
-  r.files.length ? r.files.map((f) => `${f.type}:${f.size}`).join('|') : `t:${r.text ?? ''}`
 
 export function Composer() {
   const s = useSession()
@@ -40,7 +37,6 @@ export function Composer() {
   const folderRef = useRef<HTMLInputElement>(null)
   const cameraRef = useRef<HTMLInputElement>(null)
   const ta = useRef<HTMLTextAreaElement>(null)
-  const lastSig = useRef<string | null>(null)
   const [dirSupported] = useState(supportsDirectoryPicker)
   const [clipSupported] = useState(canReadClipboard)
   const disabled = !s.canSend
@@ -95,7 +91,7 @@ export function Composer() {
         toast('Your clipboard is empty')
         return
       }
-      lastSig.current = clipSig(r)
+      setLastSeenClipboard(await clipFingerprint(r).catch(() => null))
       dispatch({ text: r.text, files: r.files, folders: [] })
       haptic()
     } catch (e) {
@@ -110,25 +106,34 @@ export function Composer() {
     }
   }
 
-  // optional: when the tab regains focus, send whatever is new on the clipboard (desktop)
+  // optional: when the tab regains focus, send whatever is new on the clipboard (desktop).
+  // Silently skipped: what it already saw, anything Connect itself copied (Copy on a
+  // card), and text that is already in the feed. Otherwise copying an item from the
+  // feed would post it again as a new card on the next focus.
   useEffect(() => {
     if (!auto || disabled) return
     let alive = true
-    const onFocus = () => {
-      void readClipboard()
-        .then((r) => {
-          if (!alive) return
-          const sig = clipSig(r)
-          if (sig === lastSig.current || (!r.files.length && !r.text?.trim())) return
-          lastSig.current = sig
-          dispatch({ text: r.text, files: r.files, folders: [] })
-        })
-        .catch(() => undefined)
+    let busy = false // focus can fire twice in a row: one read at a time
+    const onFocus = async () => {
+      if (busy) return
+      busy = true
+      try {
+        const r = await readClipboard()
+        const fp = await clipFingerprint(r)
+        if (!alive || !fp || fp === lastSeenClipboard() || isAppClipboard(fp)) return
+        setLastSeenClipboard(fp)
+        dispatch({ text: r.text, files: r.files, folders: [] }, { quiet: true })
+      } catch {
+        /* no permission or empty: nothing to send */
+      } finally {
+        busy = false
+      }
     }
-    window.addEventListener('focus', onFocus)
+    const listener = () => void onFocus()
+    window.addEventListener('focus', listener)
     return () => {
       alive = false
-      window.removeEventListener('focus', onFocus)
+      window.removeEventListener('focus', listener)
     }
   }, [auto, disabled, dispatch])
 
@@ -136,7 +141,7 @@ export function Composer() {
     const next = !auto
     if (next) {
       try {
-        lastSig.current = clipSig(await readClipboard()) // baseline: don't resend what's already there
+        setLastSeenClipboard(await clipFingerprint(await readClipboard())) // baseline: don't resend what's already there
       } catch {
         toast.error('Auto-send needs clipboard permission. Allow it in this site’s settings.')
         return

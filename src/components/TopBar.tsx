@@ -415,10 +415,27 @@ function DeviceRow({ d }: { d: DeviceView }) {
           </form>
         ) : (
           <div className="flex items-center gap-1.5 text-[14.5px] font-medium text-ink">
-            <span className="truncate">{d.label}</span>
+            <span aria-hidden className="size-2 shrink-0 rounded-full" style={{ backgroundColor: d.color }} />
+            {d.self ? (
+              <button
+                onClick={() => {
+                  setNick(d.label)
+                  setEditing(true)
+                }}
+                title="Rename this device"
+                className="-mx-1 min-w-0 truncate rounded-[8px] px-1 text-left outline-none hover:bg-mist focus-visible:ring-2 focus-visible:ring-brand"
+              >
+                {d.label}
+              </button>
+            ) : (
+              <span className="truncate">{d.label}</span>
+            )}
             {d.self && (
               <button
-                onClick={() => setEditing(true)}
+                onClick={() => {
+                  setNick(d.label)
+                  setEditing(true)
+                }}
                 className="grid size-7 place-items-center rounded-full text-ink-3 hover:bg-mist hover:text-ink pointer-coarse:size-9"
                 aria-label="Rename this device"
               >

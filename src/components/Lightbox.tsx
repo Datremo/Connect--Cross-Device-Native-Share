@@ -64,6 +64,7 @@ export default function Lightbox({ target, onClose }: { target: PreviewTarget; o
       await writeImage(await c.ensureBlob(target.itemId, target.idx))
       markCopied()
       haptic()
+      c.markReceipt(target.itemId, 'copied')
       toast.success('Image copied', { id: 'copied', duration: 1400 })
     } catch {
       toast.error('This browser can’t copy images. Use Save instead.')

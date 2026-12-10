@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Lobby, type JoinIntent } from './components/Lobby'
+import { BrandMark } from './components/BrandMark'
 import { consumeHashCredentials, loadTabSession } from './lib/p2p/credentials'
 import { isInstalledApp, recallDevice } from './lib/p2p/resume'
 import { consumeShareLaunch, takeSharedPayload, type SharedPayload } from './lib/transfers/shareTarget'
@@ -33,8 +34,10 @@ export default function App() {
   const [error, setError] = useState<StartError | null>(null)
   const booted = useRef(false)
   const fatal = secureContextProblem()
-  // installed app relaunched by Android: look up the remembered session before painting the lobby
-  const [resuming, setResuming] = useState(() => !fatal && !bootHash && !loadTabSession() && isInstalledApp())
+  // A refresh (this tab's saved session) or the installed app relaunched by Android:
+  // hold a restore screen instead of flashing the landing page while the session reopens.
+  const [resuming, setResuming] = useState(() => !fatal && !bootHash && (!!loadTabSession() || isInstalledApp()))
+  const [resumeRoom] = useState(() => loadTabSession()?.room ?? null)
   const [shared, setShared] = useState<SharedPayload | null>(null)
 
   const start = useCallback(async (intent: JoinIntent, discardMismatch = false) => {
@@ -54,6 +57,7 @@ export default function App() {
       else setError({ kind: 'other', message: e instanceof Error ? e.message : String(e) })
     } finally {
       setBusy(null)
+      setResuming(false) // on failure the lobby shows the error
     }
   }, [])
 
@@ -88,8 +92,9 @@ export default function App() {
       void recallDevice()
         .then((creds) => {
           if (creds) void start({ creds })
+          else setResuming(false)
         })
-        .finally(() => setResuming(false))
+        .catch(() => setResuming(false))
     }
   }, [start, fatal])
 
@@ -99,12 +104,12 @@ export default function App() {
 
   if (controller) {
     return (
-      <Suspense fallback={<div className="min-h-dvh bg-canvas" />}>
+      <Suspense fallback={<Restoring room={controller.room} />}>
         <SessionView controller={controller} onExit={exit} shared={shared} onSharedSent={shareDone} />
       </Suspense>
     )
   }
-  if (resuming) return <div className="min-h-dvh bg-canvas" aria-busy="true" />
+  if (resuming) return <Restoring room={resumeRoom} />
   return (
     <Lobby
       busy={busy}
@@ -116,5 +121,24 @@ export default function App() {
       onDiscardAndStart={(intent) => void start(intent, true)}
       onDismissError={() => setError(null)}
     />
+  )
+}
+
+/** Shown while a refreshed tab or relaunched app reopens its session (never the landing page). */
+function Restoring({ room }: { room: string | null }) {
+  return (
+    <div className="grid min-h-dvh place-items-center bg-canvas px-6" role="status" aria-live="polite" aria-busy="true">
+      <div className="flex flex-col items-center gap-4 text-center">
+        <BrandMark className="size-14 motion-safe:animate-pulse" />
+        <div className="flex flex-col gap-1">
+          <p className="text-[16px] font-semibold tracking-[-0.01em] text-ink">Restoring your session</p>
+          {room && (
+            <p className="font-mono text-[13.5px] text-ink-2" translate="no">
+              {room}
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
   )
 }

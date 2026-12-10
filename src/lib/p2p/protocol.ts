@@ -7,12 +7,35 @@ import { isValidItemMeta, type ItemMeta } from '../transfers/items'
  * different epochs, the older one (ties: smaller id) wins and the other converges.
  * `hello.ended` lists epochs the sender saw ended, so stale devices can't revive them.
  */
+export type ReceiptAction = 'copied' | 'saved'
+
+/** "Copied / saved by <device>" on an item. One per (item, device, action); the latest wins. */
+export interface Receipt {
+  itemId: string
+  userId: string
+  name: string
+  action: ReceiptAction
+  at: number
+}
+
 export type CtlMessage =
-  | { t: 'hello'; epoch: string | null; since: number; items: ItemMeta[]; deleted: string[]; have: string[]; ended: string[] }
+  | { t: 'hello'; epoch: string | null; since: number; items: ItemMeta[]; deleted: string[]; have: string[]; ended: string[]; receipts: Receipt[] }
   | { t: 'add'; item: ItemMeta }
   | { t: 'del'; id: string }
   | { t: 'have'; keys: string[] }
   | { t: 'end'; epoch: string }
+  /** this device copied / saved an item; the device is the Trystero-authenticated sender */
+  | { t: 'receipt'; itemId: string; action: ReceiptAction; at: number; name: string }
+
+const isAction = (v: unknown): v is ReceiptAction => v === 'copied' || v === 'saved'
+const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+const shortStr = (v: unknown, max: number): v is string => typeof v === 'string' && v.length > 0 && v.length <= max
+
+export function isReceipt(v: unknown): v is Receipt {
+  if (!v || typeof v !== 'object') return false
+  const r = v as Record<string, unknown>
+  return shortStr(r.itemId, 64) && shortStr(r.userId, 256) && shortStr(r.name, 48) && isAction(r.action) && isTime(r.at)
+}
 
 /** Per-device profile (Trystero makeUserState): each device can only write its own slot. */
 export interface DeviceProfile {
@@ -47,7 +70,9 @@ export function parseCtl(v: unknown): CtlMessage | null {
       const since = typeof m.since === 'number' && Number.isFinite(m.since) && m.since >= 0 ? m.since : 0
       const ended = strArr(m.ended, 64, 64) ? m.ended : []
       const items = (m.items as unknown[]).filter(isValidItemMeta)
-      return { t: 'hello', epoch: m.epoch as string | null, since, items, deleted: m.deleted, have: m.have, ended }
+      // older builds send no receipts
+      const receipts = Array.isArray(m.receipts) && m.receipts.length <= 20_000 ? (m.receipts as unknown[]).filter(isReceipt) : []
+      return { t: 'hello', epoch: m.epoch as string | null, since, items, deleted: m.deleted, have: m.have, ended, receipts }
     }
     case 'add':
       return isValidItemMeta(m.item) ? { t: 'add', item: m.item } : null
@@ -57,6 +82,10 @@ export function parseCtl(v: unknown): CtlMessage | null {
       return strArr(m.keys, 200_000) ? { t: 'have', keys: m.keys } : null
     case 'end':
       return typeof m.epoch === 'string' && m.epoch.length <= 64 ? { t: 'end', epoch: m.epoch } : null
+    case 'receipt':
+      return shortStr(m.itemId, 64) && isAction(m.action) && isTime(m.at) && shortStr(m.name, 48)
+        ? { t: 'receipt', itemId: m.itemId, action: m.action, at: m.at, name: m.name }
+        : null
     default:
       return null
   }

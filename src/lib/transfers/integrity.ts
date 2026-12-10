@@ -8,7 +8,7 @@
  * file when both roots match. 32 bytes per chunk: about 384 KB of digests for 3 GB.
  */
 
-export async function chunkDigest(buf: ArrayBuffer): Promise<Uint8Array<ArrayBuffer>> {
+export async function chunkDigest(buf: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(await crypto.subtle.digest('SHA-256', buf))
 }
 

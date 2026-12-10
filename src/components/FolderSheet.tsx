@@ -54,6 +54,7 @@ export default function FolderSheet({ itemId, onClose }: { itemId: string | null
     try {
       const blob = await c.zipFolder(item.meta.id)
       saveBlob(blob, `${safeFileName(item.meta.name ?? 'folder')}.zip`)
+      c.markReceipt(item.meta.id, 'saved')
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Couldn’t build the ZIP. Try again.')
     }

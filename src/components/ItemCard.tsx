@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from 'react'
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   AlertCircle,
@@ -25,7 +25,7 @@ import {
   WifiOff,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { FileView, ItemView } from '../lib/session/controller'
+import type { FileView, ItemView, ReceiptView, StreamView } from '../lib/session/controller'
 import { useController, useSession } from '../lib/session/store'
 import { canWriteImage, writeImage, writeText } from '../lib/transfers/clipboard'
 import { saveBlob, safeFileName } from '../lib/transfers/download'
@@ -38,6 +38,7 @@ import { DeviceIcon, FileBadge, Hint, cn, haptic, useIsMobile } from './kit'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { useBlobUrl, useCopied } from './useBlob'
 import { isPreviewable, useArmed, useSaveFile } from './fileActions'
+import { PULSE_EVENT } from './dispatch'
 import { useSessionUi } from './sessionUi'
 import { LIQUID_OPEN, LIQUID_PRESS } from './motion'
 import { gradientBtn, softBtn, tonalBtn } from './look'
@@ -58,9 +59,22 @@ export const ItemCard = memo(function ItemCard({ item, wide = false }: { item: I
   const [flash, setFlash] = useCopied()
   const isText = meta.kind === 'text'
   const mobile = useIsMobile()
+  const ref = useRef<HTMLElement>(null)
+
+  // "Already in session": the composer asks the existing card to show itself
+  useEffect(() => {
+    const onPulse = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== meta.id) return
+      ref.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      setFlash()
+    }
+    window.addEventListener(PULSE_EVENT, onPulse)
+    return () => window.removeEventListener(PULSE_EVENT, onPulse)
+  }, [meta.id, setFlash])
 
   return (
     <motion.article
+      ref={ref}
       whileTap={isText ? LIQUID_PRESS : undefined}
       data-flash={flash || undefined}
       className={cn(
@@ -82,6 +96,7 @@ export const ItemCard = memo(function ItemCard({ item, wide = false }: { item: I
         </>
       )}
       {item.sending.length > 0 && <SendingRow item={item} />}
+      {item.receipts.length > 0 && <ReceiptStrip receipts={item.receipts} compact={mobile} />}
     </motion.article>
   )
 })
@@ -95,18 +110,96 @@ function Meta({ item, detail }: { item: ItemView; detail?: ReactNode }) {
     <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[13.5px] text-[#56627E]">
       <span className="inline-flex min-w-0 items-center gap-1.5">
         <DeviceIcon device={meta.from.device} size={15} className="shrink-0 text-[#7896FF]" />
-        <span className="truncate">{item.fromSelf ? 'You' : meta.from.label}</span>
+        <DeviceDot color={item.fromColor} />
+        <span className="truncate font-medium text-[#3A4660]">{item.fromLabel}</span>
       </span>
       <Sep />
-      <time className="tabular shrink-0" dateTime={new Date(meta.createdAt).toISOString()}>
-        {formatTime(meta.createdAt)}
-      </time>
+      <Stamp at={meta.createdAt} />
       {detail != null && (
         <>
           <Sep />
           <span className="tabular shrink-0">{detail}</span>
         </>
       )}
+    </div>
+  )
+}
+
+/** Small per-device colour dot, so who-did-what reads at a glance with several devices. */
+function DeviceDot({ color }: { color: string }) {
+  return <span aria-hidden className="size-2 shrink-0 rounded-full ring-2 ring-white" style={{ backgroundColor: color }} />
+}
+
+const fullStamp = (at: number) =>
+  new Date(at).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+/** Readable time; full date with seconds on hover. */
+function Stamp({ at, className }: { at: number; className?: string }) {
+  return (
+    <time className={cn('tabular shrink-0', className)} dateTime={new Date(at).toISOString()} title={fullStamp(at)}>
+      {formatTime(at)}
+    </time>
+  )
+}
+
+/* ------------------------------ copy / save receipts ------------------------------ */
+
+const ACTION_WORD = { copied: 'Copied', saved: 'Saved' } as const
+
+/** "Copied by Android · 5:29 AM", or "Copied by 2 devices" with a list of who did what and when. */
+function ReceiptStrip({ receipts, compact }: { receipts: ReceiptView[]; compact: boolean }) {
+  const [open, setOpen] = useState(false)
+  const devices = new Set(receipts.map((r) => r.userId)).size
+  const verb = new Set(receipts.map((r) => r.action)).size > 1 ? 'Copied or saved' : ACTION_WORD[receipts[0]!.action]
+  const frame = cn('flex min-w-0 items-center gap-1.5 border-t border-[#E6ECF8] text-[12.5px] text-[#56627E]', compact ? 'mx-3 py-2' : 'mx-4 py-2.5 md:mx-5')
+  if (devices === 1) {
+    const r = receipts[0]!
+    const both = receipts.length > 1
+    return (
+      <div className={frame}>
+        <Check size={14} strokeWidth={2.4} className="shrink-0 text-[#16A06B]" aria-hidden />
+        <DeviceDot color={r.color} />
+        <span className="min-w-0 truncate">
+          {both ? 'Copied and saved' : ACTION_WORD[r.action]} by <span className="font-medium text-[#3A4660]">{r.self ? 'you' : r.label}</span>
+        </span>
+        <Sep />
+        <Stamp at={r.at} />
+      </div>
+    )
+  }
+  return (
+    <div className={frame}>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <button
+            className="relative z-10 -my-1 -ml-1.5 inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full px-1.5 outline-none transition-[background-color] hover:bg-[#F2F4FA] focus-visible:ring-2 focus-visible:ring-[#2878F0] data-[state=open]:bg-[#EEF3FF]"
+            onMouseEnter={() => !compact && setOpen(true)}
+            aria-label={`${verb} by ${devices} devices. Show who and when`}
+          >
+            <Check size={14} strokeWidth={2.4} className="shrink-0 text-[#16A06B]" aria-hidden />
+            <span className="truncate">
+              {verb} by <span className="font-medium text-[#3A4660]">{devices} devices</span>
+            </span>
+            <span className="flex shrink-0 -space-x-0.5" aria-hidden>
+              {[...new Map(receipts.map((r) => [r.userId, r.color])).entries()].slice(0, 4).map(([uid, c]) => (
+                <DeviceDot key={uid} color={c} />
+              ))}
+            </span>
+          </button>
+        </PopoverTrigger>
+        <PopoverContent align="start" className="w-64 p-1.5" onMouseLeave={() => !compact && setOpen(false)}>
+          <ul className="flex flex-col" aria-label="Who copied or saved this">
+            {receipts.map((r) => (
+              <li key={`${r.userId}:${r.action}`} className="flex h-9 items-center gap-2 rounded-[10px] px-2.5 text-[13px]">
+                <DeviceDot color={r.color} />
+                <span className="min-w-0 flex-1 truncate font-medium text-[#111A35]">{r.self ? 'You' : r.label}</span>
+                <span className="shrink-0 text-[#56627E]">{ACTION_WORD[r.action]}</span>
+                <Stamp at={r.at} className="w-[60px] text-right text-[#56627E]" />
+              </li>
+            ))}
+          </ul>
+        </PopoverContent>
+      </Popover>
     </div>
   )
 }
@@ -201,6 +294,7 @@ function Actions({ children, id }: { children?: ReactNode; id: string }) {
 /* ------------------------------ text: tap anywhere to copy ------------------------------ */
 
 function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) {
+  const c = useController()
   const text = item.meta.text ?? ''
   const [copied, markCopied] = useCopied()
   const [expanded, setExpanded] = useState(false)
@@ -216,6 +310,7 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
       markCopied()
       onCopied()
       haptic()
+      c.markReceipt(item.meta.id, 'copied')
       toast.success('Copied', { id: 'copied', duration: 1400 })
     } catch {
       toast.error('Couldn’t copy. Select the text and copy it manually.')
@@ -248,7 +343,14 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
                 <code>{text}</code>
               </pre>
             ) : (
-              <p className={cn('text-[16px] leading-[1.5] font-semibold tracking-[-0.01em] break-words whitespace-pre-wrap', !expanded && long && 'line-clamp-7')}>
+              <p
+                className={cn(
+                  'break-words whitespace-pre-wrap [overflow-wrap:anywhere]',
+                  // short snippets read as a headline; longer pastes as body text
+                  text.length <= 140 && lines <= 2 ? 'text-[16px] leading-[1.5] font-semibold tracking-[-0.01em]' : 'text-[15px] leading-[1.6] font-medium text-[#1E2944]',
+                  !expanded && long && 'line-clamp-7',
+                )}
+              >
                 {text}
               </p>
             )}
@@ -330,7 +432,7 @@ function TransferStatus({ item, onFetch, compact = false }: { item: ItemView; on
       <div className="flex flex-col gap-1.5" role="status">
         <Progress value={pct} tone={stalled ? 'caution' : 'brand'} aria-label={stalled ? 'Transfer paused' : 'Receiving'} className="h-2 bg-[#EEF3FF]" />
         <div className="tabular flex justify-between text-[12.5px]">
-          <span className={stalled ? 'text-[#9A5B00]' : 'text-[#56627E]'}>{stalled ? `Waiting for ${item.meta.from.label} to come back…` : 'Receiving…'}</span>
+          <span className={stalled ? 'text-[#9A5B00]' : 'text-[#56627E]'}>{stalled ? `Waiting for ${item.fromLabel} to come back…` : 'Receiving…'}</span>
           <span className="font-semibold text-[#111A35]">{pct}%</span>
         </div>
       </div>
@@ -350,17 +452,19 @@ function TransferStatus({ item, onFetch, compact = false }: { item: ItemView; on
   }
   if (compact) return null // the card's own Fetch / Save button says it
   if (item.live && item.files.every((f) => f.live)) {
-    return <p className="text-[13px] text-[#56627E]">Streams from {item.meta.from.label} straight to your disk when you save. Nothing is kept in this browser.</p>
+    return <p className="text-[13px] text-[#56627E]">Streams from {item.fromLabel} straight to your disk when you save. Nothing is kept in this browser.</p>
   }
   return (
     <p className="text-[13px] text-[#56627E]">
-      Still on {item.meta.from.label}. Fetch it to view or save.
+      Still on {item.fromLabel}. Fetch it to view or save.
       {item.progress > 0 && <span className="tabular"> {pct}% already here.</span>}
     </p>
   )
 }
 
-/** Live progress of a large file being written to disk: %, speed, ETA, cancel. */
+const PATH_LABEL: Record<StreamView['path'], string> = { lan: 'Direct (LAN)', p2p: 'Direct (P2P)', relayed: 'Relayed', unknown: '' }
+
+/** Live progress of a large file being written to disk: %, speed, connection path, ETA, cancel. */
 function StreamStatus({ item, idx, file }: { item: ItemView; idx: number; file: FileView }) {
   const c = useController()
   const save = useSaveFile()
@@ -393,9 +497,9 @@ function StreamStatus({ item, idx, file }: { item: ItemView; idx: number; file: 
       : st.phase === 'verifying'
         ? 'Verifying integrity…'
         : file.stalled
-          ? `Waiting for ${item.meta.from.label} to come back…`
+          ? `Waiting for ${item.fromLabel} to come back…`
           : st.bytesPerSec > 0
-            ? `${formatBytes(st.bytesPerSec)}/s${st.etaSec !== null ? ` · ${formatEta(st.etaSec)}` : ''}`
+            ? `${formatBytes(st.bytesPerSec)}/s${PATH_LABEL[st.path] ? ` · ${PATH_LABEL[st.path]}` : ''}${st.etaSec !== null ? ` · ${formatEta(st.etaSec)}` : ''}`
             : 'Streaming to disk…'
   return (
     <div className="flex flex-col gap-1.5" role="status">
@@ -451,6 +555,7 @@ function ImageBody({ item, wide }: { item: ItemView; wide: boolean }) {
       await writeImage(await c.ensureBlob(item.meta.id, 0))
       markCopied()
       haptic()
+      c.markReceipt(item.meta.id, 'copied')
       toast.success('Image copied', { id: 'copied', duration: 1400 })
     } catch {
       toast.error('This browser can’t copy images. Use Save instead.')
@@ -627,6 +732,7 @@ function FolderBody({ item }: { item: ItemView }) {
     try {
       const blob = await c.zipFolder(item.meta.id)
       saveBlob(blob, `${safeFileName(item.meta.name ?? 'folder')}.zip`)
+      c.markReceipt(item.meta.id, 'saved')
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Couldn’t build the ZIP. Try again.')
     }
@@ -717,6 +823,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
       markCopied()
       onCopied()
       haptic()
+      c.markReceipt(item.meta.id, 'copied')
       toast.success('Copied', { id: 'copied', duration: 1400 })
     } catch {
       toast.error('Couldn’t copy. Select the text and copy it manually.')
@@ -726,6 +833,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
     try {
       await writeImage(await c.ensureBlob(meta.id, 0))
       haptic()
+      c.markReceipt(meta.id, 'copied')
       toast.success('Image copied', { id: 'copied', duration: 1400 })
     } catch {
       toast.error('This browser can’t copy images. Use Save instead.')
@@ -735,6 +843,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
     try {
       const blob = await c.zipFolder(meta.id)
       saveBlob(blob, `${safeFileName(meta.name ?? 'folder')}.zip`)
+      c.markReceipt(meta.id, 'saved')
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Couldn’t build the ZIP. Try again.')
     }
@@ -809,7 +918,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
           : pluralize(text.length, 'character')
       : meta.kind === 'folder'
         ? pluralize(item.files.length, 'file')
-        : formatTime(meta.createdAt)
+        : <Stamp at={meta.createdAt} />
 
   /* ---- primary action ---- */
   let primary: ReactNode = null
@@ -890,6 +999,65 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
     if (item.zipping === null) menu.push({ icon: FileArchive, label: 'Download .zip', run: () => void zip() })
   }
 
+  // Plain text and code read best at full card width: header (source, direction, menu),
+  // the text itself, then a footer with its size, Show all and Copy.
+  if (meta.kind === 'text' && !href) {
+    const brief = !long && text.length <= 90
+    return (
+      <div className="flex flex-col gap-2 p-3 pt-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <span aria-hidden className={cn('grid size-8 shrink-0 place-items-center rounded-[10px] shadow-[inset_0_1px_0_white] ring-1', fmt === 'code' ? TONES.code : TONES.text)}>
+            {fmt === 'code' ? <Code2 size={16} strokeWidth={1.9} /> : <MessageSquareText size={16} strokeWidth={1.9} />}
+          </span>
+          <div className="flex min-w-0 flex-1 items-center gap-x-1.5 text-[12.5px] leading-[1.35] text-[#56627E]">
+            <DeviceDot color={item.fromColor} />
+            <span className="truncate font-medium text-[#3A4660]">{item.fromLabel}</span>
+            <Sep />
+            <Stamp at={meta.createdAt} />
+          </div>
+          <Direction item={item} small />
+          <div className="-mr-1.5">
+            <CardMenu id={meta.id} items={menu.filter((m) => m.icon !== Maximize2)} />
+          </div>
+        </div>
+        {fmt === 'code' ? (
+          <pre
+            translate="no"
+            className={cn(
+              'rounded-[14px] bg-[#F5F7FC] px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] break-words whitespace-pre-wrap text-[#111A35] ring-1 ring-[#E6ECF8]',
+              !expanded && long && 'max-h-40 overflow-hidden [mask-image:linear-gradient(to_bottom,black_65%,transparent)]',
+            )}
+          >
+            <code>{text}</code>
+          </pre>
+        ) : (
+          <p
+            className={cn(
+              'px-0.5 break-words whitespace-pre-wrap [overflow-wrap:anywhere]',
+              brief ? 'text-[16px] leading-snug font-semibold tracking-[-0.01em]' : 'text-[14.5px] leading-[1.55] font-medium text-[#1E2944]',
+              !expanded && long && 'line-clamp-6',
+            )}
+          >
+            {text}
+          </p>
+        )}
+        <div className="flex min-w-0 items-center gap-2 pt-0.5">
+          <span className="tabular shrink-0 px-0.5 text-[12.5px] text-[#56627E]">{detail}</span>
+          {long && (
+            <button
+              onClick={() => setExpanded((v) => !v)}
+              aria-expanded={expanded}
+              className="relative z-10 -my-1 inline-flex h-9 items-center rounded-full px-2.5 text-[13px] font-semibold text-[#1F63D6] outline-none active:bg-[#EEF3FF] focus-visible:ring-2 focus-visible:ring-[#2878F0]"
+            >
+              {expanded ? 'Show less' : 'Show all'}
+            </button>
+          )}
+          <div className="ml-auto">{primary}</div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="flex flex-col">
       <div className="flex items-center gap-3 p-3">
@@ -897,7 +1065,8 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="min-w-0">{title}</div>
           <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-[12.5px] leading-[1.35] text-[#56627E]">
-            <span className="max-w-full truncate">{item.fromSelf ? 'You' : meta.from.label}</span>
+            <DeviceDot color={item.fromColor} />
+            <span className="max-w-full min-w-0 truncate">{item.fromLabel}</span>
             <Sep />
             <span className="tabular shrink-0">{detail}</span>
           </div>

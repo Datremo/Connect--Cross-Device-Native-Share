@@ -50,7 +50,83 @@ export class ClipboardUnavailableError extends Error {
   }
 }
 
+/* ------------------------------------------------------------------ echo guard */
+
+/**
+ * Fingerprints of what Connect itself put on the OS clipboard (Copy on a card, the
+ * lightbox, …) during this page's life, plus the last clipboard content the
+ * auto-send watcher has seen. The watcher skips both, so copying an item never
+ * re-posts it as a new card. In memory only; cleared when the session ends.
+ */
+const lastAppClipboardHashes = new Set<string>()
+let lastSeenClipboardHash: string | null = null
+
+/** Same text however the OS hands it back: line endings, Unicode form and outer whitespace normalised. */
+export const normalizeClipText = (t: string): string => t.replace(/\r\n?/g, '\n').normalize('NFC').trim()
+
+const hex = (buf: ArrayBuffer): string => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('')
+
+export async function textFingerprint(text: string): Promise<string> {
+  return `t:${hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(normalizeClipText(text))))}`
+}
+
+/**
+ * Pixel fingerprint: copying converts images to PNG and the OS may re-encode them,
+ * so the bytes differ but the pixels do not. Hashes a 32×32 RGBA thumbnail.
+ */
+export async function imageFingerprint(blob: Blob): Promise<string> {
+  try {
+    const bmp = await createImageBitmap(blob)
+    try {
+      const canvas = document.createElement('canvas')
+      canvas.width = canvas.height = 32
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      if (!ctx) throw new Error('no 2d context')
+      ctx.drawImage(bmp, 0, 0, 32, 32)
+      const px = ctx.getImageData(0, 0, 32, 32).data
+      return `i:${bmp.width}x${bmp.height}:${hex(await crypto.subtle.digest('SHA-256', px))}`
+    } finally {
+      bmp.close()
+    }
+  } catch {
+    return `b:${blob.type}:${blob.size}`
+  }
+}
+
+/** One fingerprint for a whole clipboard read, or null when it is empty. */
+export async function clipFingerprint(r: ClipboardRead): Promise<string | null> {
+  if (r.files.length) {
+    const parts = await Promise.all(r.files.map((f) => (f.type.startsWith('image/') ? imageFingerprint(f) : Promise.resolve(`f:${f.type}:${f.size}`))))
+    return parts.join('|')
+  }
+  return r.text?.trim() ? textFingerprint(r.text) : null
+}
+
+export function markAppClipboard(fp: string): void {
+  lastAppClipboardHashes.add(fp)
+  lastSeenClipboardHash = fp
+  if (lastAppClipboardHashes.size > 256) lastAppClipboardHashes.delete(lastAppClipboardHashes.values().next().value!)
+}
+
+export const isAppClipboard = (fp: string): boolean => lastAppClipboardHashes.has(fp)
+export const lastSeenClipboard = (): string | null => lastSeenClipboardHash
+export const setLastSeenClipboard = (fp: string | null): void => {
+  lastSeenClipboardHash = fp
+}
+export function forgetAppClipboard(): void {
+  lastAppClipboardHashes.clear()
+  lastSeenClipboardHash = null
+}
+
 export async function writeText(text: string): Promise<void> {
+  // fingerprinted alongside the write (awaiting first could cost Safari its user activation)
+  const fp = textFingerprint(text)
+  fp.catch(() => undefined)
+  await writeTextRaw(text)
+  markAppClipboard(await fp)
+}
+
+async function writeTextRaw(text: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text)
   } catch {
@@ -90,6 +166,9 @@ async function toPng(blob: Blob): Promise<Blob> {
 }
 
 export async function writeImage(blob: Blob): Promise<void> {
+  const fp = imageFingerprint(blob)
+  fp.catch(() => undefined)
   // Passing a Promise keeps Safari's user-activation window open during conversion.
   await navigator.clipboard.write([new ClipboardItem({ 'image/png': toPng(blob) })])
+  markAppClipboard(await fp)
 }

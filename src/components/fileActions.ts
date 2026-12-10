@@ -23,12 +23,16 @@ export function useSaveFile() {
           return
         }
         const r = await c.saveStreaming(itemId, idx, sink)
-        if (r === 'saved') toast.success(`Saved ${name}`, { id: `saved-${itemId}-${idx}` })
+        if (r === 'saved') {
+          toast.success(`Saved ${name}`, { id: `saved-${itemId}-${idx}` })
+          c.markReceipt(itemId, 'saved')
+        }
         return
       }
       try {
         const blob = await c.ensureBlob(itemId, idx)
         saveBlob(blob, name)
+        c.markReceipt(itemId, 'saved')
       } catch (e) {
         toast.error(e instanceof Error ? e.message : 'Couldn’t save the file. Try again.')
       }
