@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from 'react'
-import { Check, ChevronDown, CloudDownload, LogOut, MoreHorizontal, MoreVertical, Pencil, Power, QrCode, Radio, X, type LucideIcon } from 'lucide-react'
+import { useState, useSyncExternalStore, type ReactNode } from 'react'
+import { Check, ChevronDown, CloudDownload, LogOut, MoreHorizontal, MoreVertical, Pencil, Plus, Power, QrCode, Radio, Trash2, Users, X, type LucideIcon } from 'lucide-react'
 import { buildJoinLink } from '../lib/p2p/credentials'
 import { useController, useSession } from '../lib/session/store'
 import type { ConnStatus, DeviceView, PeerView } from '../lib/session/controller'
@@ -10,6 +10,7 @@ import { ConsequenceList, DeviceIcon, Hint, Sheet, cn, useIsMobile } from './kit
 import { softBtn } from './look'
 import { useSessionUi } from './sessionUi'
 import { SafetyCode } from './SafetyCode'
+import { useSessions, type SessionTab } from './sessions'
 
 /* ------------------------------------------------------------------ status */
 
@@ -64,7 +65,14 @@ export function pathLabel(p: PeerView): { text: string; tone: string } {
 
 /* ------------------------------------------------------------------ bar */
 
-type Confirm = 'end' | 'leave' | null
+/** `endme`: End for me (wipe this device only); `end`: End & wipe all. Leave needs no confirmation. */
+type Confirm = 'end' | 'endme' | null
+
+/** Leave (rejoin any time): disconnects this tab and keeps its encrypted copy. */
+function useLeave(): () => void {
+  const c = useController()
+  return () => void c.leave()
+}
 
 export function TopBar() {
   const s = useSession()
@@ -81,10 +89,11 @@ export function TopBar() {
       )}
     >
       {mobile ? (
-        <MobileBar onMenu={() => setMenuOpen(true)} onConfirm={setConfirm} />
+        <MobileBar onMenu={() => setMenuOpen(true)} />
       ) : (
         <DesktopBar onConfirm={setConfirm} />
       )}
+      <SessionStrip />
       {mobile && (
         <SessionMenuSheet
           open={menuOpen}
@@ -103,9 +112,12 @@ export function TopBar() {
 const circleBtn =
   'grid size-10 shrink-0 place-items-center rounded-full bg-white/90 text-[#111A35] shadow-[0_6px_16px_-10px_rgb(40_70_160/0.45),0_1px_2px_rgb(17_26_53/0.05)] ring-1 ring-[#DFE6F7] outline-none transition-[background-color,scale] duration-200 ease-spring active:scale-95 active:bg-[#EEF3FF] focus-visible:ring-2 focus-visible:ring-[#2878F0]'
 
-function MobileBar({ onMenu, onConfirm }: { onMenu: () => void; onConfirm: (c: Confirm) => void }) {
+function MobileBar({ onMenu }: { onMenu: () => void }) {
   const s = useSession()
   const ui = useSessionUi()
+  const leave = useLeave()
+  const sessions = useSessions()
+  const single = !!sessions && sessions.list.length === 1
   const remote = s.devices.filter((d) => !d.self)
   const self = s.devices.find((d) => d.self)
   const canShare = typeof navigator.share === 'function'
@@ -122,9 +134,16 @@ function MobileBar({ onMenu, onConfirm }: { onMenu: () => void; onConfirm: (c: C
         <span className="text-[23px] font-bold tracking-[-0.035em] text-[#111A35]" translate="no">
           Connect
         </span>
-        <button onClick={onMenu} aria-label="Session menu" className={cn(circleBtn, 'ml-auto')}>
-          <MoreVertical size={20} aria-hidden />
-        </button>
+        <div className="ml-auto flex items-center gap-2">
+          {single && (
+            <button onClick={sessions.openAdd} aria-label="Add another session" title="Add another session" className={circleBtn}>
+              <Plus size={20} aria-hidden />
+            </button>
+          )}
+          <button onClick={onMenu} aria-label="Session menu" className={circleBtn}>
+            <MoreVertical size={20} aria-hidden />
+          </button>
+        </div>
       </div>
 
       <div className="mt-2 flex items-center gap-2 rounded-[22px] bg-white/85 p-2 pr-2.5 shadow-[0_16px_40px_-28px_rgb(40_70_160/0.45),0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7] backdrop-blur-xl">
@@ -154,8 +173,8 @@ function MobileBar({ onMenu, onConfirm }: { onMenu: () => void; onConfirm: (c: C
         <button onClick={ui.openPair} aria-label="Connect another device: show QR code" className={circleBtn}>
           <QrCode size={20} aria-hidden />
         </button>
-        {/* this device only; End & Wipe for everyone lives in the session menu */}
-        <button onClick={() => onConfirm('leave')} aria-label="Log out of this device" className={cn(circleBtn, 'text-[#E84C5B] active:bg-[#FFEEF0]')}>
+        {/* Leave keeps this device's copy; End for me / End & wipe all live in the session menu */}
+        <button onClick={leave} aria-label="Leave session (rejoin any time)" title="Leave (rejoin any time)" className={circleBtn}>
           <LogOut size={19} strokeWidth={2.2} aria-hidden className="translate-x-px" />
         </button>
       </div>
@@ -166,6 +185,10 @@ function MobileBar({ onMenu, onConfirm }: { onMenu: () => void; onConfirm: (c: C
 function DesktopBar({ onConfirm }: { onConfirm: (c: Confirm) => void }) {
   const s = useSession()
   const ui = useSessionUi()
+  const leave = useLeave()
+  const [endOpen, setEndOpen] = useState(false)
+  const sessions = useSessions()
+  const single = !!sessions && sessions.list.length === 1
   const remote = s.devices.filter((d) => !d.self)
   const st = STATUS[s.status]
 
@@ -210,19 +233,44 @@ function DesktopBar({ onConfirm }: { onConfirm: (c: Confirm) => void }) {
       </Popover>
 
       <div className="ml-auto flex shrink-0 items-center gap-2.5">
+        {single && (
+          <Hint label="Open another session next to this one">
+            <Button variant="ghost" onClick={sessions.openAdd} className="h-10 rounded-full px-3 text-[14px] font-semibold text-[#56627E] hover:bg-white hover:text-[#111A35]">
+              <Plus aria-hidden /> Session
+            </Button>
+          </Hint>
+        )}
         <Hint label="Show QR code and link">
           <Button variant="outline" onClick={ui.openPair} className={cn('h-10 rounded-full px-4 text-[14px] font-semibold', softBtn)}>
             <QrCode aria-hidden className="text-[#2878F0]" /> Connect device
           </Button>
         </Hint>
         <span className="mx-1 h-6 w-px bg-[#DFE6F7]" aria-hidden />
-        <Button
-          variant="destructive-soft"
-          onClick={() => onConfirm('end')}
-          className="h-10 rounded-full bg-[#FFEEF0] px-4 text-[14px] font-semibold text-[#D23A4B] ring-1 ring-[#E84C5B]/20 hover:bg-[#FFE2E6]"
-        >
-          <Power aria-hidden /> End & Wipe
-        </Button>
+        <Hint label="Disconnect this tab. Your items stay here; rejoin any time">
+          <Button variant="outline" onClick={leave} className={cn('h-10 rounded-full px-4 text-[14px] font-semibold', softBtn)}>
+            <LogOut aria-hidden className="text-[#56627E]" /> Leave
+          </Button>
+        </Hint>
+        <Popover open={endOpen} onOpenChange={setEndOpen}>
+          <PopoverTrigger asChild>
+            <Button
+              variant="destructive-soft"
+              className="h-10 rounded-full bg-[#FFEEF0] pr-3 pl-4 text-[14px] font-semibold text-[#D23A4B] ring-1 ring-[#E84C5B]/20 hover:bg-[#FFE2E6]"
+              aria-label="End session options"
+            >
+              <Power aria-hidden /> End
+              <ChevronDown size={15} className="opacity-70" aria-hidden />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-[300px] p-1.5">
+            <EndChoices
+              onPick={(c) => {
+                setEndOpen(false)
+                onConfirm(c)
+              }}
+            />
+          </PopoverContent>
+        </Popover>
         <Popover>
           <PopoverTrigger asChild>
             <Button variant="ghost" size="icon" aria-label="More session options" className="rounded-full text-[#56627E] hover:bg-white hover:text-[#111A35]">
@@ -232,14 +280,128 @@ function DesktopBar({ onConfirm }: { onConfirm: (c: Confirm) => void }) {
           <PopoverContent align="end" className="w-80">
             <PreloadToggle />
             <Separator className="my-1" />
-            <MenuRow icon={LogOut} onClick={() => onConfirm('leave')}>
-              Log out of this device
-            </MenuRow>
-            <Separator className="my-1" />
             <PersistenceNote />
           </PopoverContent>
         </Popover>
       </div>
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ session switcher */
+
+const STRIP_DOT: Record<ConnStatus, string> = {
+  starting: 'bg-ink-3',
+  waiting: 'bg-[#F0A928]',
+  live: 'bg-[#16B879]',
+  reconnecting: 'bg-caution-dot animate-pulse',
+  offline: 'bg-ink-3',
+  ended: 'bg-ink-3',
+}
+
+/** Shown only with two or more open sessions: one pill each, plus "+". */
+function SessionStrip() {
+  const sessions = useSessions()
+  if (!sessions || sessions.list.length < 2) return null
+  return (
+    <nav aria-label="Open sessions" className="mx-auto w-full max-w-[1240px] px-3 pb-2 sm:px-4 md:px-6 lg:px-8">
+      <ul className="-mx-1 flex snap-x items-center gap-2 overflow-x-auto px-1 py-1 [scrollbar-width:none]">
+        {sessions.list.map((t) => (
+          <li key={t.room} className="shrink-0 snap-start">
+            <SessionPill tab={t} active={t.room === sessions.active} onSwitch={() => sessions.switchTo(t.room)} onRename={(l) => sessions.rename(t.room, l)} />
+          </li>
+        ))}
+        {sessions.list.length < sessions.max && (
+          <li className="shrink-0">
+            <button
+              onClick={sessions.openAdd}
+              aria-label="Add another session"
+              className="inline-flex h-9 items-center gap-1 rounded-full px-3 text-[13px] font-semibold text-[#56627E] ring-1 ring-[#DFE6F7] ring-dashed transition-[background-color] hover:bg-white active:bg-[#EEF3FF]"
+            >
+              <Plus size={15} aria-hidden /> Session
+            </button>
+          </li>
+        )}
+      </ul>
+    </nav>
+  )
+}
+
+function SessionPill({ tab, active, onSwitch, onRename }: { tab: SessionTab; active: boolean; onSwitch: () => void; onRename: (label: string) => void }) {
+  const c = tab.controller
+  const snap = useSyncExternalStore(c.subscribe, c.getSnapshot)
+  const peers = snap.devices.filter((d) => !d.self).length
+  const [editing, setEditing] = useState<string | null>(null)
+  const name = tab.label ?? tab.room
+  const commit = () => {
+    if (editing !== null) onRename(editing)
+    setEditing(null)
+  }
+
+  if (editing !== null) {
+    return (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          commit()
+        }}
+        className="flex h-9 items-center gap-1 rounded-full bg-white pr-1 pl-3 ring-2 ring-[#2878F0]"
+      >
+        <input
+          autoFocus
+          value={editing}
+          maxLength={32}
+          onChange={(e) => setEditing(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => e.key === 'Escape' && setEditing(null)}
+          placeholder={tab.room}
+          aria-label="Name this session (only on this device)"
+          className="w-36 bg-transparent text-[13.5px] font-semibold text-[#111A35] outline-none"
+        />
+        <button type="submit" aria-label="Save name" className="grid size-7 place-items-center rounded-full text-[#2878F0] hover:bg-[#EEF3FF]">
+          <Check size={15} aria-hidden />
+        </button>
+      </form>
+    )
+  }
+
+  return (
+    <div
+      className={cn(
+        'flex h-9 items-center rounded-full ring-1 transition-[background-color,box-shadow]',
+        active ? 'bg-white shadow-[0_4px_14px_-8px_rgb(40_70_160/0.5)] ring-[#2878F0]/45' : 'bg-white/60 ring-[#DFE6F7] hover:bg-white',
+      )}
+    >
+      <button
+        onClick={onSwitch}
+        aria-current={active ? 'page' : undefined}
+        aria-label={`${name}: ${STATUS[snap.status].label}, ${peers === 1 ? '1 other device' : `${peers} other devices`}${tab.unread ? `, ${tab.unread} new` : ''}`}
+        className={cn('flex h-full items-center gap-2 rounded-full pl-3 text-[13.5px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-[#2878F0]', active ? 'pr-1 text-[#111A35]' : 'pr-3 text-[#3A4660]')}
+      >
+        <span aria-hidden className={cn('size-2 shrink-0 rounded-full', STRIP_DOT[snap.status])} />
+        <span className="max-w-[11rem] truncate" translate={tab.label ? undefined : 'no'}>
+          {name}
+        </span>
+        <span aria-hidden className="tabular inline-flex items-center gap-0.5 text-[12px] font-medium text-[#56627E]">
+          <Users size={12} strokeWidth={2.2} />
+          {peers}
+        </span>
+        {tab.unread > 0 && !active && (
+          <span aria-hidden className="tabular grid h-5 min-w-5 place-items-center rounded-full bg-[#2878F0] px-1 text-[11px] font-bold text-white">
+            {tab.unread > 9 ? '9+' : tab.unread}
+          </span>
+        )}
+      </button>
+      {active && (
+        <button
+          onClick={() => setEditing(tab.label ?? '')}
+          aria-label={`Rename ${name} (only on this device)`}
+          title="Rename (only on this device)"
+          className="mr-1 grid size-7 place-items-center rounded-full text-[#56627E] outline-none hover:bg-[#EEF3FF] hover:text-[#111A35] focus-visible:ring-2 focus-visible:ring-[#2878F0]"
+        >
+          <Pencil size={13} aria-hidden />
+        </button>
+      )}
     </div>
   )
 }
@@ -253,6 +415,7 @@ function Logo({ className }: { className?: string }) {
 function SessionMenuSheet({ open, onOpenChange, onConfirm }: { open: boolean; onOpenChange: (o: boolean) => void; onConfirm: (c: Confirm) => void }) {
   const s = useSession()
   const ui = useSessionUi()
+  const leave = useLeave()
   return (
     <Sheet open={open} onOpenChange={onOpenChange} title="Session" description={statusLine(s.status, s.devices.filter((d) => !d.self))}>
       <div className="flex flex-col gap-4 pb-2">
@@ -271,16 +434,49 @@ function SessionMenuSheet({ open, onOpenChange, onConfirm }: { open: boolean; on
             Connect another device
           </MenuRow>
           <PreloadToggle large />
-          <MenuRow icon={LogOut} onClick={() => onConfirm('leave')} large>
-            Log out of this device
+          <MenuRow
+            icon={LogOut}
+            onClick={() => {
+              onOpenChange(false)
+              leave()
+            }}
+            large
+          >
+            Leave <span className="text-ink-2">· rejoin any time</span>
+          </MenuRow>
+          <MenuRow icon={Trash2} onClick={() => onConfirm('endme')} large>
+            End for me <span className="text-ink-2">· wipe this device</span>
           </MenuRow>
         </div>
         <Button variant="destructive-soft" size="lg" className="w-full" onClick={() => onConfirm('end')}>
-          <Power aria-hidden /> End & Wipe for everyone
+          <Power aria-hidden /> End & wipe all devices
         </Button>
         <PersistenceNote />
       </div>
     </Sheet>
+  )
+}
+
+/** The two permanent exits, each with what it does in one line. */
+function EndChoices({ onPick }: { onPick: (c: Exclude<Confirm, null>) => void }) {
+  const row = 'flex w-full items-start gap-3 rounded-[12px] px-3 py-2.5 text-left transition-[background-color] outline-none focus-visible:ring-2 focus-visible:ring-[#2878F0]'
+  return (
+    <div className="flex flex-col">
+      <button onClick={() => onPick('endme')} className={cn(row, 'hover:bg-mist active:bg-mist-strong')}>
+        <Trash2 size={17} className="mt-0.5 shrink-0 text-ink-2" aria-hidden />
+        <span className="flex flex-col gap-0.5">
+          <span className="text-[14px] font-semibold text-ink">End for me</span>
+          <span className="text-[12.5px] text-ink-2">Wipe this device only. The others keep going.</span>
+        </span>
+      </button>
+      <button onClick={() => onPick('end')} className={cn(row, 'hover:bg-[#FFEEF0] active:bg-[#FFE2E6]')}>
+        <Power size={17} className="mt-0.5 shrink-0 text-[#D23A4B]" aria-hidden />
+        <span className="flex flex-col gap-0.5">
+          <span className="text-[14px] font-semibold text-[#D23A4B]">End & wipe all</span>
+          <span className="text-[12.5px] text-ink-2">Ends the session and wipes every connected device.</span>
+        </span>
+      </button>
+    </div>
   )
 }
 
@@ -475,13 +671,13 @@ function ConfirmEnd({ kind, onClose, hasPeers }: { kind: Confirm; onClose: () =>
     <Sheet
       open={kind !== null}
       onOpenChange={(o) => !o && !busy && onClose()}
-      title={end ? 'End the session and wipe every device?' : 'Log out of this device?'}
+      title={end ? 'End session and permanently wipe all items on every connected device?' : 'End this session on your device only?'}
       description={
         end
           ? hasPeers
             ? 'Every connected device immediately does all of this:'
             : 'This device immediately does all of this. Devices that are offline wipe when they next open this session.'
-          : 'This device disconnects and erases its copy of the session. Your other devices stay connected and keep their items; rejoin any time with the same codes.'
+          : 'All cached items, files and session data on this device will be permanently wiped, while other connected devices continue normally.'
       }
       size="md"
       footer={
@@ -490,8 +686,8 @@ function ConfirmEnd({ kind, onClose, hasPeers }: { kind: Confirm; onClose: () =>
             <X aria-hidden /> Cancel
           </Button>
           <Button variant="destructive" onClick={() => void run()} disabled={busy}>
-            {end ? <Power aria-hidden /> : <LogOut aria-hidden />}
-            {busy ? (end ? 'Wiping…' : 'Logging out…') : end ? 'End & Wipe for everyone' : 'Log out'}
+            {end ? <Power aria-hidden /> : <Trash2 aria-hidden />}
+            {busy ? 'Wiping…' : end ? 'End & wipe all' : 'End for me'}
           </Button>
         </>
       }

@@ -113,6 +113,11 @@ export const lastSeenClipboard = (): string | null => lastSeenClipboardHash
 export const setLastSeenClipboard = (fp: string | null): void => {
   lastSeenClipboardHash = fp
 }
+/** Text the user copied natively (Ctrl+C) from inside Connect: guarded like our own writes. */
+export function markCopiedText(text: string): void {
+  if (text.trim()) void textFingerprint(text).then(markAppClipboard, () => undefined)
+}
+
 export function forgetAppClipboard(): void {
   lastAppClipboardHashes.clear()
   lastSeenClipboardHash = null

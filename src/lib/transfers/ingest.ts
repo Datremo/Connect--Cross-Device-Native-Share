@@ -45,9 +45,20 @@ export function snapshotDrop(dt: DataTransfer): () => Promise<Ingested> {
   } else {
     plainFiles.push(...Array.from(dt.files))
   }
-  const text = entries.length || plainFiles.length ? undefined : dt.getData('text/plain') || undefined
+  const noFiles = !entries.length && !plainFiles.length
+  // a link or text dragged from another tab: the URL list first (browsers put the page
+  // title in text/plain for some drags), then plain text
+  const uri = noFiles ? firstUri(dt.getData('text/uri-list')) : undefined
+  const plain = noFiles ? dt.getData('text/plain') || undefined : undefined
+  // an image dragged from another page arrives as markup when the browser gives no file
+  const imgSrc = noFiles ? imageSrc(dt.getData('text/html')) : undefined
+  const text = plain && /^https?:\/\//i.test(plain.trim()) ? plain : (uri ?? plain)
 
   return async () => {
+    if (noFiles && imgSrc && (!text || text === imgSrc)) {
+      const img = await fetchImage(imgSrc)
+      if (img) return { files: [img], folders: [], text: undefined }
+    }
     const out: Ingested = { files: [...plainFiles], folders: [], text }
     for (const entry of entries) {
       if (entry.isDirectory) {
@@ -59,6 +70,40 @@ export function snapshotDrop(dt: DataTransfer): () => Promise<Ingested> {
       }
     }
     return out
+  }
+}
+
+function firstUri(list: string): string | undefined {
+  return list
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith('#'))
+}
+
+function imageSrc(html: string): string | undefined {
+  if (!html) return undefined
+  const m = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/i.exec(html)
+  const src = m?.[1]?.replace(/&amp;/g, '&')
+  return src && /^(https?:|data:image\/)/i.test(src) ? src : undefined
+}
+
+/**
+ * Turns an image dragged from another page into a file. Only works when that site allows
+ * cross-origin reads (or for data: URLs); otherwise the caller sends the link instead.
+ */
+async function fetchImage(src: string): Promise<File | null> {
+  try {
+    const ctrl = new AbortController()
+    const t = setTimeout(() => ctrl.abort(), 8_000)
+    const res = await fetch(src, { signal: ctrl.signal, credentials: 'omit', referrerPolicy: 'no-referrer' }).finally(() => clearTimeout(t))
+    if (!res.ok) return null
+    const blob = await res.blob()
+    if (!blob.type.startsWith('image/') || blob.size > 64 * 1024 * 1024) return null
+    const ext = blob.type.split('/')[1]?.split('+')[0] || 'png'
+    const base = src.startsWith('data:') ? 'image' : decodeURIComponent(new URL(src).pathname.split('/').pop() || 'image').replace(/\.[a-z0-9]+$/i, '')
+    return new File([blob], `${base.slice(0, 80) || 'image'}.${ext}`, { type: blob.type })
+  } catch {
+    return null
   }
 }
 

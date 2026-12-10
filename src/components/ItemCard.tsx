@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react'
 import {
   AlertCircle,
   ArrowUpRight,
+  CloudUpload,
   Check,
   Code2,
   Copy,
@@ -215,6 +216,15 @@ function Sep() {
 /** Direction, only where the data says so: sent from this device, or fully received from another. */
 function Direction({ item, small = false }: { item: ItemView; small?: boolean }) {
   const size = small ? 'h-6 gap-1 px-2 text-[11.5px]' : 'h-7 gap-1 px-2.5 text-[12.5px]'
+  if (item.fromSelf && item.pendingSync)
+    return (
+      <span
+        className={cn('inline-flex shrink-0 items-center rounded-full bg-[#FFF5E3] font-semibold text-[#9A5B00]', size)}
+        title="Kept on this device and sent as soon as the other devices reconnect"
+      >
+        <CloudUpload size={small ? 13 : 14} aria-hidden className="motion-safe:animate-pulse" /> {small ? 'Syncing…' : 'Syncing once reconnected…'}
+      </span>
+    )
   if (item.fromSelf)
     return (
       <span className={cn('inline-flex shrink-0 items-center rounded-full bg-[#F2F4FA] font-semibold text-[#56627E]', size)}>
@@ -293,11 +303,25 @@ function Actions({ children, id }: { children?: ReactNode; id: string }) {
 
 /* ------------------------------ text: tap anywhere to copy ------------------------------ */
 
+/**
+ * Click on a text card's text opens the full-text reader, unless the click ended a drag
+ * selection (so words can still be highlighted right on the card) or hit a control.
+ */
+function useOpenReader(itemId: string): (e: React.MouseEvent) => void {
+  const ui = useSessionUi()
+  return (e) => {
+    if (window.getSelection()?.toString()) return
+    if ((e.target as HTMLElement).closest('a,button,input,textarea,[role="menu"]')) return
+    ui.openText(itemId)
+  }
+}
+
 function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) {
   const c = useController()
+  const ui = useSessionUi()
   const text = item.meta.text ?? ''
   const [copied, markCopied] = useCopied()
-  const [expanded, setExpanded] = useState(false)
+  const openReader = useOpenReader(item.meta.id)
   const lines = text.split('\n').length
   const long = text.length > 420 || lines > 8
   const fmt = item.meta.textFormat
@@ -324,7 +348,7 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
       </Tile>
       <div className="flex min-w-0 flex-1 flex-col gap-3">
         <div className="flex items-start gap-3">
-          <div className="min-w-0 flex-1">
+          <div className={cn('min-w-0 flex-1', !href && 'relative z-10 cursor-pointer select-text')} onClick={href ? undefined : openReader}>
             {href ? (
               <>
                 <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#56627E]" translate="no">
@@ -337,7 +361,7 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
                 translate="no"
                 className={cn(
                   'rounded-[14px] bg-[#F5F7FC] px-3.5 py-3 font-mono text-[13px] leading-relaxed break-words whitespace-pre-wrap text-[#111A35] ring-1 ring-[#E6ECF8]',
-                  !expanded && long && 'max-h-52 overflow-hidden [mask-image:linear-gradient(to_bottom,black_70%,transparent)]',
+                  long && 'max-h-52 overflow-hidden [mask-image:linear-gradient(to_bottom,black_70%,transparent)]',
                 )}
               >
                 <code>{text}</code>
@@ -348,7 +372,7 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
                   'break-words whitespace-pre-wrap [overflow-wrap:anywhere]',
                   // short snippets read as a headline; longer pastes as body text
                   text.length <= 140 && lines <= 2 ? 'text-[16px] leading-[1.5] font-semibold tracking-[-0.01em]' : 'text-[15px] leading-[1.6] font-medium text-[#1E2944]',
-                  !expanded && long && 'line-clamp-7',
+                  long && 'line-clamp-7',
                 )}
               >
                 {text}
@@ -360,9 +384,9 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <Meta item={item} detail={fmt === 'code' ? pluralize(lines, 'line') : href ? 'Link' : pluralize(text.length, 'character')} />
-          {long && !href && (
-            <Button variant="ghost" size="sm" className="relative z-10 h-8 px-2.5 text-[#1F63D6]" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded}>
-              {expanded ? 'Show less' : 'Show all'}
+          {!href && (
+            <Button variant="ghost" size="sm" className="relative z-10 h-8 px-2.5 text-[#1F63D6]" onClick={() => ui.openText(item.meta.id)} aria-haspopup="dialog">
+              <Maximize2 aria-hidden /> {long ? 'Show all' : 'Expand'}
             </Button>
           )}
           <div className="ml-auto">
@@ -377,7 +401,8 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
                   Open <ExternalLink size={15} aria-hidden className="text-[#2878F0]" />
                 </a>
               )}
-              {/* Stretched button: its ::after covers the whole card, so a tap anywhere copies. */}
+              {/* Links: a stretched button (its ::after covers the card), so a tap anywhere copies.
+                  Text and code: the text opens the reader instead, and stays selectable. */}
               <button
                 data-copy
                 onClick={() => void copy()}
@@ -385,7 +410,7 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
                 className={cn(
                   'inline-flex items-center gap-1.5 transition-[background-color,color,filter] outline-none',
                   ACTION,
-                  "after:absolute after:inset-0 after:rounded-[24px] after:content-['']",
+                  href && "after:absolute after:inset-0 after:rounded-[24px] after:content-['']",
                   copied ? cn('font-semibold', gradientBtn) : tonalBtn,
                 )}
               >
@@ -804,9 +829,9 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
   const ui = useSessionUi()
   const save = useSaveFile()
   const [copied, markCopied] = useCopied()
-  const [expanded, setExpanded] = useState(false)
   const [imgCopy] = useState(canWriteImage)
   const { meta } = item
+  const openReader = useOpenReader(meta.id)
   const f = item.files[0]
   const url = useBlobUrl(meta.id, 0, meta.kind === 'image' && !!f?.complete)
   const text = meta.text ?? ''
@@ -895,11 +920,11 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
         <span className="line-clamp-1 text-[14px] leading-snug font-medium break-all text-[#1F63D6]">{text.trim()}</span>
       </>
     ) : fmt === 'code' ? (
-      <code className={cn('block font-mono text-[13px] leading-snug break-words whitespace-pre-wrap', !expanded && 'line-clamp-2')} translate="no">
+      <code className={cn('block font-mono text-[13px] leading-snug break-words whitespace-pre-wrap line-clamp-2')} translate="no">
         {text}
       </code>
     ) : (
-      <span className={cn('block text-[15px] leading-snug font-semibold tracking-[-0.01em] break-words whitespace-pre-wrap', !expanded && 'line-clamp-2')}>{text}</span>
+      <span className={cn('block text-[15px] leading-snug font-semibold tracking-[-0.01em] break-words whitespace-pre-wrap line-clamp-2')}>{text}</span>
     )
   } else {
     const name = meta.kind === 'folder' ? (meta.name ?? 'Folder') : (f?.entry.name ?? item.title)
@@ -931,7 +956,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
         className={cn(
           'inline-flex items-center gap-1.5 transition-[background-color,color,filter] outline-none',
           CHIP,
-          "after:absolute after:inset-0 after:rounded-[22px] after:content-['']",
+          href && "after:absolute after:inset-0 after:rounded-[22px] after:content-['']",
           copied ? gradientBtn : tonalBtn,
         )}
       >
@@ -985,7 +1010,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
   /* ---- ⋯ menu ---- */
   const menu: { icon: typeof Copy; label: string; run: () => void }[] = []
   if (href) menu.push({ icon: ExternalLink, label: 'Open link', run: () => window.open(href, '_blank', 'noopener,noreferrer') })
-  if (meta.kind === 'text' && long && !href) menu.push({ icon: Maximize2, label: expanded ? 'Show less' : 'Show all', run: () => setExpanded((v) => !v) })
+  if (meta.kind === 'text' && !href) menu.push({ icon: Maximize2, label: 'Open full text', run: () => ui.openText(meta.id) })
   if (meta.kind === 'image' && f?.complete) {
     menu.push({ icon: Maximize2, label: 'View photo', run: () => ui.openPreview({ itemId: meta.id, idx: 0 }) })
     if (imgCopy) menu.push({ icon: Copy, label: 'Copy image', run: () => void copyImage() })
@@ -1023,19 +1048,21 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
         {fmt === 'code' ? (
           <pre
             translate="no"
+            onClick={openReader}
             className={cn(
-              'rounded-[14px] bg-[#F5F7FC] px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] break-words whitespace-pre-wrap text-[#111A35] ring-1 ring-[#E6ECF8]',
-              !expanded && long && 'max-h-40 overflow-hidden [mask-image:linear-gradient(to_bottom,black_65%,transparent)]',
+              'relative z-10 cursor-pointer rounded-[14px] bg-[#F5F7FC] px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] break-words whitespace-pre-wrap text-[#111A35] select-text ring-1 ring-[#E6ECF8]',
+              long && 'max-h-40 overflow-hidden [mask-image:linear-gradient(to_bottom,black_65%,transparent)]',
             )}
           >
             <code>{text}</code>
           </pre>
         ) : (
           <p
+            onClick={openReader}
             className={cn(
-              'px-0.5 break-words whitespace-pre-wrap [overflow-wrap:anywhere]',
+              'relative z-10 cursor-pointer px-0.5 break-words whitespace-pre-wrap select-text [overflow-wrap:anywhere]',
               brief ? 'text-[16px] leading-snug font-semibold tracking-[-0.01em]' : 'text-[14.5px] leading-[1.55] font-medium text-[#1E2944]',
-              !expanded && long && 'line-clamp-6',
+              long && 'line-clamp-6',
             )}
           >
             {text}
@@ -1043,15 +1070,13 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
         )}
         <div className="flex min-w-0 items-center gap-2 pt-0.5">
           <span className="tabular shrink-0 px-0.5 text-[12.5px] text-[#56627E]">{detail}</span>
-          {long && (
-            <button
-              onClick={() => setExpanded((v) => !v)}
-              aria-expanded={expanded}
-              className="relative z-10 -my-1 inline-flex h-9 items-center rounded-full px-2.5 text-[13px] font-semibold text-[#1F63D6] outline-none active:bg-[#EEF3FF] focus-visible:ring-2 focus-visible:ring-[#2878F0]"
-            >
-              {expanded ? 'Show less' : 'Show all'}
-            </button>
-          )}
+          <button
+            onClick={() => ui.openText(meta.id)}
+            aria-haspopup="dialog"
+            className="relative z-10 -my-1 inline-flex h-9 items-center gap-1 rounded-full px-2.5 text-[13px] font-semibold text-[#1F63D6] outline-none active:bg-[#EEF3FF] focus-visible:ring-2 focus-visible:ring-[#2878F0]"
+          >
+            <Maximize2 size={14} aria-hidden /> {long ? 'Show all' : 'Expand'}
+          </button>
           <div className="ml-auto">{primary}</div>
         </div>
       </div>

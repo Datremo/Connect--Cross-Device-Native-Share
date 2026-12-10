@@ -42,52 +42,92 @@ const open = () =>
     },
   })
 
-/** Encrypts and stores the credentials (installed app only); refreshes the 24 h window. */
-export async function rememberDevice(c: Credentials): Promise<void> {
-  if (!isInstalledApp()) return
+async function readList(): Promise<{ key: CryptoKey | null; list: Credentials[]; at: number }> {
+  const db = await open()
+  let rec: Rec | undefined
   try {
-    const db = await open()
-    try {
-      const prev = (await db.get(STORE, SLOT)) as Rec | undefined
-      const key = prev?.key ?? (await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']))
-      const iv = crypto.getRandomValues(new Uint8Array(12))
-      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify({ room: c.room, key: c.key })))
-      await db.put(STORE, { key, iv, ct, at: Date.now() } satisfies Rec, SLOT)
-    } finally {
-      db.close()
-    }
-  } catch {
-    /* storage unavailable: the app just falls back to the lobby after a relaunch */
+    rec = (await db.get(STORE, SLOT)) as Rec | undefined
+  } finally {
+    db.close()
+  }
+  if (!rec) return { key: null, list: [], at: 0 }
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, rec.key, rec.ct)
+  const v = JSON.parse(new TextDecoder().decode(plain)) as unknown
+  // older builds stored one { room, key }; now a list of open sessions
+  const raw = Array.isArray(v) ? v : [v]
+  const list = raw.filter(
+    (c): c is Credentials => !!c && typeof (c as Credentials).room === 'string' && typeof (c as Credentials).key === 'string',
+  )
+  return { key: rec.key, list: list.map((c) => ({ room: c.room, key: c.key })), at: rec.at }
+}
+
+async function writeList(key: CryptoKey | null, list: Credentials[]): Promise<void> {
+  if (!list.length) return forgetDevice()
+  const db = await open()
+  try {
+    const k = key ?? (await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']))
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(JSON.stringify(list)))
+    await db.put(STORE, { key: k, iv, ct, at: Date.now() } satisfies Rec, SLOT)
+  } finally {
+    db.close()
   }
 }
 
-/** Credentials to resume with after a relaunch of the installed app, or null. */
-export async function recallDevice(): Promise<Credentials | null> {
-  if (!isInstalledApp()) return null
-  try {
-    const db = await open()
-    let rec: Rec | undefined
+// one writer at a time: several open sessions remember / forget themselves concurrently
+let queue: Promise<unknown> = Promise.resolve()
+const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+  const p = queue.then(fn, fn)
+  queue = p.catch(() => undefined)
+  return p
+}
+
+/** Encrypts and stores this open session (installed app only); refreshes the 24 h window. */
+export function rememberDevice(c: Credentials): Promise<void> {
+  if (!isInstalledApp()) return Promise.resolve()
+  return serial(async () => {
     try {
-      rec = (await db.get(STORE, SLOT)) as Rec | undefined
-    } finally {
-      db.close()
+      const cur = await readList().catch(() => ({ key: null, list: [] as Credentials[], at: 0 }))
+      const list = [...cur.list.filter((x) => x.room !== c.room), { room: c.room, key: c.key }].slice(-4)
+      await writeList(cur.key, list)
+    } catch {
+      /* storage unavailable: the app just falls back to the lobby after a relaunch */
     }
-    if (!rec) return null
-    if (Date.now() - rec.at > RESUME_TTL_MS) {
+  })
+}
+
+/** Sessions to resume after a relaunch of the installed app (empty when none or expired). */
+export async function recallDevice(): Promise<Credentials[]> {
+  if (!isInstalledApp()) return []
+  try {
+    const { list, at } = await serial(readList)
+    if (list.length && Date.now() - at > RESUME_TTL_MS) {
       await forgetDevice()
-      return null
+      return []
     }
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, rec.key, rec.ct)
-    const v = JSON.parse(new TextDecoder().decode(plain)) as Partial<Credentials>
-    return typeof v.room === 'string' && typeof v.key === 'string' ? { room: v.room, key: v.key } : null
+    return list
   } catch {
     await forgetDevice()
-    return null
+    return []
   }
 }
 
-/** Deletes the remembered credentials and the device key. */
-export async function forgetDevice(): Promise<void> {
+/**
+ * Forgets one session (`room`), or everything (no argument: deletes the database and
+ * the device key).
+ */
+export async function forgetDevice(room?: string): Promise<void> {
+  if (room !== undefined) {
+    return serial(async () => {
+      try {
+        const cur = await readList()
+        if (!cur.list.length) return
+        await writeList(cur.key, cur.list.filter((x) => x.room !== room))
+      } catch {
+        await deleteDB(DB).catch(() => undefined)
+      }
+    })
+  }
   try {
     await deleteDB(DB)
   } catch {

@@ -11,13 +11,14 @@ import {
   hasTurn,
   isLiveSize,
 } from '../config'
-import { clearTabSession, normalizePasscode, normalizeRoom, saveTabSession, type Credentials } from '../p2p/credentials'
+import { normalizePasscode, normalizeRoom, removeTabSession, saveTabSession, type Credentials } from '../p2p/credentials'
 import { forgetDevice, rememberDevice } from '../p2p/resume'
 import { detectDevice, loadNickname, saveNickname, type DeviceInfo } from '../p2p/device'
-import { isChunkRequest, isDigestRequest, parseCtl, type CtlMessage, type DeviceProfile, type Receipt, type ReceiptAction } from '../p2p/protocol'
+import { isChunkRequest, isDigestRequest, parseCtl, type ByeReason, type CtlMessage, type DeviceProfile, type Receipt, type ReceiptAction } from '../p2p/protocol'
 import { safetyFingerprint, type Fingerprint } from '../p2p/fingerprint'
 import { BulkError, BulkHub, type BulkSource } from '../p2p/bulk'
-import { asChunkReq, asCtl, asDigestReq, asProfile, detectPath, openRoom, type PathKind, type RoomHandles } from '../p2p/room'
+import { asChunkReq, asCtl, asDigestReq, asProfile, closePeer, detectPath, openRoom, type PathKind, type RoomHandles } from '../p2p/room'
+import { holdSessionLock, sessionLockName, startHeartbeat } from './keepAlive'
 import { sessionTag } from '../storage/crypto'
 import { SessionCache, type CachedState } from '../storage/sessionCache'
 import { BlobBuilder } from '../transfers/download'
@@ -29,7 +30,7 @@ import { forgetAppClipboard, normalizeClipText } from '../transfers/clipboard'
 import { SaveCancelled, type SaveSink } from '../transfers/streamSave'
 import { Emitter } from '../util/emitter'
 import { fileKey, parseFileKey, randomId } from '../util/ids'
-import { revokeAllObjectUrls, revokeObjectUrl } from '../util/objectUrls'
+import { revokeObjectUrl, revokeObjectUrlsFor } from '../util/objectUrls'
 import { setWakeLock } from '../util/wakeLock'
 
 /* ============================== public view types ============================== */
@@ -119,6 +120,8 @@ export interface ItemView {
   fromColor: string
   /** newest first; one per device and action */
   receipts: ReceiptView[]
+  /** sent from here while the other devices were reconnecting: goes out the moment one is back */
+  pendingSync: boolean
 }
 
 export interface SessionIssue {
@@ -147,7 +150,7 @@ export interface SessionSnapshot {
 
 export type SessionEvent =
   | { type: 'device-joined'; label: string }
-  | { type: 'device-left'; label: string }
+  | { type: 'device-left'; label: string; left?: boolean }
   | { type: 'item-received'; title: string; from: string }
   | { type: 'ended'; by: string }
   | { type: 'error'; message: string }
@@ -199,7 +202,19 @@ const LEAVE_GRACE_MS = 12_000
 
 /** Alone and visible this long → rejoin; the gap grows ×1.5 up to the max while nobody answers. */
 const REJOIN_FIRST_MS = 8_000
-const REJOIN_MAX_MS = 60_000
+const REJOIN_MAX_MS = 30_000
+/** in a background tab, rejoin less often (the other device's return still reaches us via the relays) */
+const REJOIN_HIDDEN_MAX_MS = 60_000
+/**
+ * Right after losing every peer: rejoin after these gaps (from the previous attempt), then
+ * every 8 s for RECOVER_WINDOW_MS. Shorter gaps would cut off a handshake still in flight:
+ * discovery plus ICE usually take 1–4 s.
+ */
+const RECOVER_GAPS_MS = [2_000, 4_000, 8_000]
+const RECOVER_WINDOW_MS = 120_000
+/** heartbeat period; keepalive pings every KEEPALIVE_TICKS ticks (9 s) */
+const TICK_MS = 3_000
+const KEEPALIVE_TICKS = 3
 
 /** UI refresh budget for progress-only changes (speed, %, ETA). */
 const PROGRESS_MS = 180
@@ -323,6 +338,9 @@ const expectedChunkBytes = (f: FileRec, i: number): number =>
 const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T | undefined> =>
   Promise.race([p, new Promise<undefined>((r) => setTimeout(() => r(undefined), ms))])
 
+/** Sessions open in this tab (up to MAX_SESSIONS), each fully isolated; see teardown. */
+const openSessions = new Set<SessionController>()
+
 /* ============================== controller ============================== */
 
 export class SessionController extends Emitter {
@@ -369,6 +387,23 @@ export class SessionController extends Emitter {
   /** how long to sit alone before rejoining (grows while nobody answers) */
   private rejoinGap = REJOIN_FIRST_MS
   private early: (() => void)[] = []
+  /** heartbeat ticks (3 s, from a worker so background tabs keep the pace) */
+  private ticks = 0
+  private stopHeartbeat: (() => void) | null = null
+  private releaseLock: (() => void) | null = null
+  /** fast rejoin steps used right after losing every peer */
+  private recoverStep = 0
+  private lastProbe = 0
+  /** consecutive unanswered keepalive pings per peer */
+  private misses = new Map<string, number>()
+  /** automatic rejoins after "found the device but could not connect" (reset on success) */
+  private connectRetries = 0
+  /** userIds that said they left on purpose: their "left" toast shows at once */
+  private leftOnPurpose = new Set<string>()
+  /** the last device left on purpose: nothing to recover, so "Waiting", not "Reconnecting" */
+  private aloneOnPurpose = false
+  /** own items created while reconnecting; cleared once a peer has been sent the feed */
+  private pendingSync = new Set<string>()
   private reconnecting = false
   private hadPeers = false
   private lastPeerSeen = 0
@@ -404,6 +439,7 @@ export class SessionController extends Emitter {
   /* ---------------------------- lifecycle ---------------------------- */
 
   async start(opts: StartOptions): Promise<void> {
+    openSessions.add(this)
     // Join the room right away: Trystero's passcode key derivation and relay discovery
     // run while the local cache unlocks (its own 600k-round PBKDF2). Peer events that
     // arrive meanwhile wait in `early` until the feed is restored.
@@ -451,8 +487,9 @@ export class SessionController extends Emitter {
     window.addEventListener('online', this.onOnline)
     window.addEventListener('offline', this.onOffline)
     document.addEventListener('visibilitychange', this.onVisibility)
-    this.timers.push(setInterval(this.pingAll, PING_INTERVAL_MS))
-    this.timers.push(setInterval(this.watchdog, 3_000))
+    this.stopHeartbeat = startHeartbeat(this.tick, TICK_MS)
+    this.releaseLock = holdSessionLock(sessionLockName(this.room))
+    window.addEventListener('focus', this.onFocus)
     window.addEventListener('pagehide', this.onPageHide)
     window.addEventListener('pageshow', this.onPageShow)
     this.status = navigator.onLine ? 'waiting' : 'offline'
@@ -485,7 +522,15 @@ export class SessionController extends Emitter {
       room.onPeerLeave(({ peerId }) => this.afterBoot(() => this.onPeerLeave(peerId))),
       room.onError((err) => {
         if (err.code === 'decrypt-failed') this.lastDecryptFail = Date.now()
-        else if (err.code === 'peer-connect-failed') this.lastConnectFail = Date.now()
+        else if (err.code === 'peer-connect-failed') {
+          this.lastConnectFail = Date.now()
+          // Found the other device but ICE failed. Two quick automatic retries (a fresh
+          // handshake often picks a path that works); after that the banner offers Retry now.
+          if (this.peers.size === 0 && this.connectRetries < 2) {
+            this.connectRetries++
+            setTimeout(() => this.peers.size === 0 && void this.reconnect(), 1_000 * this.connectRetries)
+          }
+        }
         else if (err.code === 'relay-failed') this.lastRelayFail = Date.now()
         this.changed()
       }),
@@ -519,12 +564,19 @@ export class SessionController extends Emitter {
    */
   private onPageHide = (e: PageTransitionEvent) => {
     if (this.disposed || !this.handles) return
+    // tell the others first, so they close this connection now instead of keeping a zombie
+    this.sayBye('away')
     if (e.persisted) {
       // into the back/forward cache: leave now, rejoin on pageshow
       void this.disconnect()
       return
     }
     void this.handles.room.leave().catch(() => undefined)
+  }
+
+  /** Best-effort goodbye on the open channels (fire and forget: the page may be unloading). */
+  private sayBye(reason: ByeReason): void {
+    if (this.peers.size) this.sendTo(null, { t: 'bye', reason })
   }
 
   private onPageShow = (e: PageTransitionEvent) => {
@@ -573,6 +625,8 @@ export class SessionController extends Emitter {
   }
 
   private onOnline = () => {
+    // a network flip invalidates every ICE path: start over at once
+    this.recoverStep = 0
     void this.reconnect()
   }
   private onOffline = () => this.changed()
@@ -587,35 +641,103 @@ export class SessionController extends Emitter {
     void this.probePeers()
   }
 
-  /** Pings every peer; if none answers within 2.5 s (or none is left), rejoin at once. */
+  private onFocus = () => {
+    if (document.visibilityState === 'visible') void this.probePeers()
+  }
+
+  /**
+   * Pings every peer (2.5 s). Peers that don't answer are dropped one by one (their
+   * connection is closed, so Trystero accepts their next handshake at once); if nobody is
+   * left, rejoin now and keep retrying quickly (see watchdog).
+   */
   private async probePeers(): Promise<void> {
     const h = this.handles
-    if (this.disposed || !h || this.reconnecting || !navigator.onLine) return
+    const now = Date.now()
+    if (this.disposed || !h || this.reconnecting || !navigator.onLine || now - this.lastProbe < 1_500) return
+    this.lastProbe = now
     if (this.peers.size === 0) {
-      if (this.hadPeers && Date.now() - this.lastReconnect > 4_000) void this.reconnect()
+      if (this.hadPeers && !this.aloneOnPurpose && now - this.lastReconnect > 3_000) {
+        this.recoverStep = 0
+        void this.reconnect()
+      }
       return
     }
-    const alive = await Promise.all([...this.peers.keys()].map((id) => withTimeout(h.room.ping(id), 2_500).then((ms) => typeof ms === 'number', () => false)))
-    if (this.disposed || h !== this.handles) return
     // bytes still moving prove the link is up even if a ping queued behind them
-    const moving = this.activeTransfers() > 0 && Date.now() - this.lastProgressAt < 3_000
-    if (alive.some(Boolean) || moving) this.pingAll()
-    else void this.reconnect()
+    if (this.activeTransfers() > 0 && now - this.lastProgressAt < 3_000) return this.pingAll()
+    const ids = [...this.peers.keys()]
+    const alive = await Promise.all(ids.map((id) => this.isAlive(h, id, 2_500)))
+    if (this.disposed || h !== this.handles) return
+    ids.forEach((id, i) => !alive[i] && this.evict(id))
+    if (alive.some(Boolean)) this.pingAll()
+    else {
+      this.recoverStep = 0
+      void this.reconnect()
+    }
+  }
+
+  private isAlive(h: RoomHandles, peerId: string, ms: number): Promise<boolean> {
+    return withTimeout(h.room.ping(peerId), ms).then(
+      (v) => typeof v === 'number',
+      () => false,
+    )
+  }
+
+  /** Drops a dead peer now: closes its connection (Trystero then accepts a fresh handshake from it). */
+  private evict(peerId: string): void {
+    if (!this.peers.has(peerId)) return
+    if (this.handles) closePeer(this.handles.room, peerId)
+    this.onPeerLeave(peerId)
+  }
+
+  /** Every TICK_MS, from the heartbeat worker (keeps its pace in background tabs). */
+  private tick = () => {
+    if (this.disposed) return
+    this.ticks++
+    if (this.ticks % KEEPALIVE_TICKS === 0) void this.keepalive()
+    if (this.ticks % (PING_INTERVAL_MS / TICK_MS) === 0) this.pingAll()
+    this.watchdog()
+  }
+
+  /**
+   * Light liveness ping to every peer, visible or not. Keeps the channel warm and finds a
+   * peer that vanished without saying goodbye (phone killed, network gone): after two
+   * missed pings it is dropped instead of lingering as a zombie.
+   */
+  private async keepalive(): Promise<void> {
+    const h = this.handles
+    if (!h || this.reconnecting || this.peers.size === 0) return
+    if (this.activeTransfers() > 0 && Date.now() - this.lastProgressAt < 3_000) return
+    await Promise.all(
+      [...this.peers.keys()].map(async (id) => {
+        const ok = await this.isAlive(h, id, 5_000)
+        if (h !== this.handles || !this.peers.has(id)) return
+        const n = ok ? 0 : (this.misses.get(id) ?? 0) + 1
+        this.misses.set(id, n)
+        if (n >= 2) this.evict(id)
+      }),
+    )
   }
 
   private watchdog = () => {
-    if (this.disposed || document.visibilityState !== 'visible' || !navigator.onLine) return
+    if (this.disposed || !navigator.onLine) return
     const now = Date.now()
+    const visible = document.visibilityState === 'visible'
     if (this.peers.size > 0) {
       this.rejoinGap = REJOIN_FIRST_MS
-    } else if (this.booted && !this.reconnecting && now - Math.max(this.lastPeerSeen, this.lastReconnect, this.bootedAt) > this.rejoinGap) {
-      // Alone while visible. After its first few quick announcements Trystero only
-      // re-announces every 60 s, so a device that missed them (it was backgrounded,
-      // or a relay hiccuped) could wait a minute. Rejoining restarts the quick
-      // announcements; the room key is cached, so it costs no new PBKDF2.
-      this.rejoinGap = Math.min(this.rejoinGap * 1.5, REJOIN_MAX_MS)
-      // a device that is simply alone keeps saying "Waiting"; one that lost its peers shows the rejoin
-      void this.reconnect(!(this.hadPeers && now - this.lastPeerSeen < 25_000))
+      this.recoverStep = 0
+    } else if (this.booted && !this.reconnecting) {
+      // Alone. After its first few quick announcements Trystero only re-announces every
+      // 60 s, so a device that missed them (it was backgrounded, or a relay hiccuped)
+      // could wait a minute. Rejoining restarts the quick announcements; the room key is
+      // cached, so it costs no new PBKDF2.
+      const recovering = this.hadPeers && !this.aloneOnPurpose && now - this.lastPeerSeen < RECOVER_WINDOW_MS
+      const gap = recovering ? RECOVER_GAPS_MS[Math.min(this.recoverStep, RECOVER_GAPS_MS.length - 1)]! : this.rejoinGap
+      if (now - Math.max(this.lastPeerSeen, this.lastReconnect, this.bootedAt) > gap) {
+        if (recovering) this.recoverStep++
+        else this.rejoinGap = Math.min(this.rejoinGap * 1.5, visible ? REJOIN_MAX_MS : REJOIN_HIDDEN_MAX_MS)
+        // a device that is simply alone keeps saying "Waiting"; one that lost its peers shows the rejoin
+        void this.reconnect(!recovering)
+      }
     }
     this.updateWakeLock()
   }
@@ -649,7 +771,16 @@ export class SessionController extends Emitter {
     this.lastPeerSeen = Date.now()
     this.lastDecryptFail = 0
     this.lastConnectFail = 0
-    this.sendTo(peerId, this.helloMessage())
+    this.connectRetries = 0
+    this.aloneOnPurpose = false
+    this.misses.delete(peerId)
+    this.leftOnPurpose.delete(userId)
+    // the feed (including anything sent while alone) goes out in hello
+    void this.handles?.ctl
+      .send(asCtl(this.helloMessage()), { target: peerId })
+      .then(() => this.flushPendingSync())
+      .catch(() => undefined)
+    this.evictStaleTabs(peerId, userId)
     this.bulk?.attach(peerId, this.handles?.room.getPeers()[peerId]?.connection ?? null)
     // announce once the device's signed profile arrives (or after a grace period)
     if (userId !== this.selfUserId) setTimeout(() => this.announceDevice(userId), 3_000)
@@ -657,10 +788,36 @@ export class SessionController extends Emitter {
     this.changed()
   }
 
+  /**
+   * The same device is back under a new peer id (refresh, reopened tab). Its old
+   * connection may still look open for a while: ping it, and drop it if it is dead.
+   * Live extra tabs of the same browser profile answer and stay.
+   */
+  private evictStaleTabs(peerId: string, userId: string): void {
+    const h = this.handles
+    if (!h) return
+    for (const [id, p] of this.peers) {
+      if (id === peerId || p.userId !== userId) continue
+      void this.isAlive(h, id, 2_000).then((ok) => !ok && h === this.handles && this.evict(id))
+    }
+  }
+
+  private flushPendingSync(): void {
+    if (!this.pendingSync.size) return
+    for (const id of this.pendingSync) {
+      const rec = this.items.get(id)
+      if (rec) rec.view = null
+    }
+    this.pendingSync.clear()
+    this.changed()
+  }
+
   private onPeerLeave(peerId: string): void {
     const p = this.peers.get(peerId)
     const label = p ? this.displayLabel(p.userId) : '' // before the peer is gone from the device list
+    if (!p) return
     this.peers.delete(peerId)
+    this.misses.delete(peerId)
     this.inflight.delete(peerId)
     this.bulk?.drop(peerId)
     for (const set of this.holders.values()) set.delete(peerId)
@@ -669,10 +826,12 @@ export class SessionController extends Emitter {
       // A refresh or a quick app switch comes back within seconds as a new peer of the
       // same device: only say it left if it stays away (and then no "connected" either).
       const uid = p.userId
-      setTimeout(() => {
+      const gone = () => {
         if (this.disposed || [...this.peers.values()].some((q) => q.userId === uid)) return
-        if (this.announced.delete(uid)) this.emitEvent({ type: 'device-left', label })
-      }, LEAVE_GRACE_MS)
+        if (this.announced.delete(uid)) this.emitEvent({ type: 'device-left', label, left: this.leftOnPurpose.has(uid) })
+      }
+      if (this.leftOnPurpose.has(uid)) gone()
+      else setTimeout(gone, LEAVE_GRACE_MS)
     }
     this.changed()
   }
@@ -823,6 +982,15 @@ export class SessionController extends Emitter {
       case 'end':
         if (this.isOurEpoch(msg.epoch)) {
           void this.teardown(this.labelFor(userId))
+        }
+        break
+      case 'bye':
+        // this tab is closing, reloading or leaving: drop its connection now (no zombie)
+        if (msg.reason === 'leave') this.leftOnPurpose.add(userId)
+        this.evict(peerId)
+        if (msg.reason === 'leave' && this.peers.size === 0) {
+          this.aloneOnPurpose = true
+          this.changed()
         }
         break
       case 'receipt':
@@ -989,6 +1157,8 @@ export class SessionController extends Emitter {
     const rec = this.makeRec(meta, sources)
     this.items.set(meta.id, rec)
     void this.cache?.putItem(meta)
+    // alone for a moment (the others are reconnecting): kept here and sent in hello on their return
+    if (this.peers.size === 0 && this.hadPeers) this.pendingSync.add(meta.id)
     this.sendTo(null, { t: 'add', item: meta })
     void this.persistLocalSources(rec)
     this.changed()
@@ -1655,8 +1825,13 @@ export class SessionController extends Emitter {
     this.changed()
   }
 
+  /** The device name is one per device: every open session broadcasts it. */
   setNickname(nick: string): void {
     saveNickname(nick)
+    for (const c of openSessions.size ? openSessions : [this]) c.applyNickname(nick)
+  }
+
+  private applyNickname(nick: string): void {
     this.nickname = nick.trim().slice(0, 32)
     void this.handles?.profile.set(asProfile(this.profileValue()))
     this.changed()
@@ -1672,23 +1847,71 @@ export class SessionController extends Emitter {
     await this.teardown('you')
   }
 
-  /** Disconnect and wipe this device only; the session continues for others. */
+  /** End for me: disconnect and wipe this device only; the session continues for the others. */
   async leaveAndWipe(): Promise<void> {
+    await this.sayGoodbye()
     await this.teardown(null)
   }
 
-  private async teardown(by: string | null): Promise<void> {
+  /**
+   * Leave (rejoin any time): disconnect this tab and stop auto-rejoining it, but keep the
+   * encrypted local copy, so joining again with the same codes restores every item.
+   * Nothing is broadcast except a goodbye; the other devices keep going.
+   */
+  async leave(): Promise<void> {
     if (this.disposed) return
+    await this.sayGoodbye()
+    this.saveNow()
+    this.stopBackground()
     this.disposed = true
     this.abort.abort()
+    for (const w of [...this.holderWaiters]) w()
+    await this.disconnect()
+    for (const rec of this.items.values()) for (const f of rec.files) {
+      f.blob = null
+      f.parts = null
+    }
+    revokeObjectUrlsFor(this.items.keys())
+    this.items.clear()
+    setWakeLock(false, this.room)
+    openSessions.delete(this)
+    // no auto-rejoin on refresh or on the installed app's relaunch; the cache stays
+    removeTabSession(this.room)
+    await forgetDevice(this.room)
+    this.endedBy = 'paused'
+    this.status = 'ended'
+    this.emitEvent({ type: 'ended', by: this.endedBy })
+    this.changed()
+  }
+
+  /** A goodbye the other devices see at once ("left the session"), sent before closing. */
+  private async sayGoodbye(): Promise<void> {
+    if (!this.handles || this.peers.size === 0) return
+    await withTimeout(this.handles.ctl.send(asCtl({ t: 'bye', reason: 'leave' })), 1_000).catch(() => undefined)
+  }
+
+  /** Stops the heartbeat, releases the Web Lock and drops window listeners. */
+  private stopBackground(): void {
     for (const t of this.timers.splice(0)) clearInterval(t)
+    this.stopHeartbeat?.()
+    this.stopHeartbeat = null
+    this.releaseLock?.()
+    this.releaseLock = null
     if (this.saveTimer) clearTimeout(this.saveTimer)
     if (this.progressTimer) clearTimeout(this.progressTimer)
     window.removeEventListener('online', this.onOnline)
     window.removeEventListener('offline', this.onOffline)
+    window.removeEventListener('focus', this.onFocus)
     document.removeEventListener('visibilitychange', this.onVisibility)
     window.removeEventListener('pagehide', this.onPageHide)
     window.removeEventListener('pageshow', this.onPageShow)
+  }
+
+  private async teardown(by: string | null): Promise<void> {
+    if (this.disposed) return
+    this.stopBackground()
+    this.disposed = true
+    this.abort.abort()
     for (const w of [...this.holderWaiters]) w()
     await this.disconnect()
     // wipe in-memory state
@@ -1696,24 +1919,29 @@ export class SessionController extends Emitter {
       f.blob = null
       f.parts = null
     }
+    revokeObjectUrlsFor(this.items.keys())
     this.items.clear()
     this.deleted.clear()
+    this.pendingSync.clear()
     this.holders.clear()
     this.userHave.clear()
-    revokeAllObjectUrls()
-    setWakeLock(false)
+    setWakeLock(false, this.room)
+    openSessions.delete(this)
     // wipe persisted state
     const epochs = [this.epoch, ...this.aliases].filter((e): e is string => !!e)
     await this.cache?.wipe().catch(() => undefined)
     await this.endedWrites
     if (by !== null) for (const e of epochs) await SessionCache.recordEnded(this.tag, e).catch(() => undefined)
-    clearTabSession()
-    forgetAppClipboard()
-    // the nickname is part of this session's identity: gone with it
-    saveNickname('')
+    removeTabSession(this.room)
+    await forgetDevice(this.room)
+    // Device-wide traces (clipboard fingerprints, nickname, Trystero identity) go with the
+    // last open session only: other sessions in this tab still use them.
+    if (openSessions.size === 0) {
+      forgetAppClipboard()
+      saveNickname('')
+      await clearUserIdentity(APP_ID).catch(() => undefined)
+    }
     this.nickname = ''
-    await forgetDevice()
-    await clearUserIdentity(APP_ID).catch(() => undefined)
     this.epoch = null
     this.aliases.clear()
     this.endedBy = by ?? 'left'
@@ -1724,15 +1952,11 @@ export class SessionController extends Emitter {
 
   /** Release resources without wiping (e.g. React StrictMode double-mount). */
   async dispose(): Promise<void> {
+    openSessions.delete(this)
     if (this.disposed) return
+    this.stopBackground()
     this.disposed = true
     this.abort.abort()
-    for (const t of this.timers.splice(0)) clearInterval(t)
-    window.removeEventListener('online', this.onOnline)
-    window.removeEventListener('offline', this.onOffline)
-    document.removeEventListener('visibilitychange', this.onVisibility)
-    window.removeEventListener('pagehide', this.onPageHide)
-    window.removeEventListener('pageshow', this.onPageShow)
     await this.disconnect()
   }
 
@@ -1742,16 +1966,22 @@ export class SessionController extends Emitter {
     if (this.saveTimer) clearTimeout(this.saveTimer)
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null
-      if (this.disposed || !this.cache) return
-      const state: CachedState = {
-        epoch: this.epoch,
-        createdAt: this.createdAt,
-        deleted: [...this.deleted].slice(-5000),
-        aliases: [...this.aliases].slice(-16),
-        receipts: this.allReceipts(),
-      }
-      void this.cache.saveState(state)
+      if (!this.disposed) this.saveNow()
     }, 250)
+  }
+
+  private saveNow(): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer)
+    this.saveTimer = null
+    if (!this.cache) return
+    const state: CachedState = {
+      epoch: this.epoch,
+      createdAt: this.createdAt,
+      deleted: [...this.deleted].slice(-5000),
+      aliases: [...this.aliases].slice(-16),
+      receipts: this.allReceipts(),
+    }
+    void this.cache.saveState(state)
   }
 
   /* ---------------------------- events & snapshot ---------------------------- */
@@ -1778,7 +2008,7 @@ export class SessionController extends Emitter {
   }
 
   private updateWakeLock(): void {
-    setWakeLock(!this.disposed && this.activeTransfers() > 0)
+    setWakeLock(!this.disposed && this.activeTransfers() > 0, this.room)
   }
 
   getSnapshot = (): SessionSnapshot => {
@@ -1857,7 +2087,7 @@ export class SessionController extends Emitter {
       else if (this.reconnecting && !this.quietReconnect) status = 'reconnecting'
       else if (!selfId) status = 'starting'
       else if (this.peers.size > 0) status = 'live'
-      else if (this.hadPeers && now - this.lastPeerSeen < 25_000) status = 'reconnecting'
+      else if (this.hadPeers && !this.aloneOnPurpose && now - this.lastPeerSeen < 25_000) status = 'reconnecting'
       else status = 'waiting'
     }
 
@@ -1943,6 +2173,7 @@ export class SessionController extends Emitter {
       orphan: rec.meta.from.userId === selfId && rec.files.some((f) => !f.complete && isLiveSize(f.entry.size)),
       fromLabel: rec.meta.from.userId === selfId ? 'You' : (labelOf(rec.meta.from.userId) ?? rec.meta.from.label),
       fromColor: deviceColor(rec.meta.from.userId),
+      pendingSync: this.pendingSync.has(rec.meta.id),
       receipts: [...rec.receipts.values()]
         .sort((a, b) => b.at - a.at)
         .map((r) => ({

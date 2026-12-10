@@ -4,6 +4,8 @@
  */
 let sentinel: WakeLockSentinel | null = null
 let wanted = false
+/** owners that currently want the lock (one per open session) */
+const owners = new Set<string>()
 
 async function acquire(): Promise<void> {
   if (!wanted || sentinel || document.visibilityState !== 'visible') return
@@ -18,7 +20,10 @@ async function acquire(): Promise<void> {
   }
 }
 
-export function setWakeLock(want: boolean): void {
+export function setWakeLock(want: boolean, owner = 'default'): void {
+  if (want) owners.add(owner)
+  else owners.delete(owner)
+  want = owners.size > 0
   wanted = want
   if (want) void acquire()
   else if (sentinel) {

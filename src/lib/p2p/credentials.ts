@@ -126,37 +126,104 @@ export function consumeHashCredentials(): Credentials | null {
 }
 
 /* Tab-scoped persistence so an accidental refresh rejoins automatically.
-   sessionStorage dies with the tab and is wiped on End. */
-const SS_KEY = 'cb.session'
+   sessionStorage dies with the tab. One tab can have up to MAX_SESSIONS sessions open at
+   once: all of them (with their local labels) and the one on screen are kept here; each is
+   removed when it is left or ended. */
+const SS_KEY = 'cb.sessions'
+const LEGACY_KEY = 'cb.session'
 
-export type StoredSession = Credentials
+/** Most sessions one tab keeps open at the same time. */
+export const MAX_SESSIONS = 4
 
-export function saveTabSession(s: StoredSession): void {
+export interface StoredSession extends Credentials {
+  /** local name for this session ("Family"); never sent to anyone */
+  label?: string
+}
+
+export interface TabSessions {
+  list: StoredSession[]
+  active: string | null
+}
+
+const isCreds = (v: unknown): v is StoredSession =>
+  !!v && typeof v === 'object' && typeof (v as StoredSession).room === 'string' && typeof (v as StoredSession).key === 'string'
+
+export function loadTabSessions(): TabSessions {
   try {
-    sessionStorage.setItem(SS_KEY, JSON.stringify(s))
+    const raw = sessionStorage.getItem(SS_KEY)
+    if (raw) {
+      const v = JSON.parse(raw) as Partial<TabSessions>
+      const list = (Array.isArray(v.list) ? v.list : [])
+        .filter(isCreds)
+        .slice(0, MAX_SESSIONS)
+        .map((c) => ({ room: c.room, key: c.key, ...(typeof c.label === 'string' && c.label ? { label: c.label.slice(0, 32) } : {}) }))
+      const active = typeof v.active === 'string' && list.some((c) => c.room === v.active) ? v.active : (list[0]?.room ?? null)
+      return { list, active }
+    }
+    // a tab saved by the single-session build
+    const old = sessionStorage.getItem(LEGACY_KEY)
+    const v = old ? (JSON.parse(old) as unknown) : null
+    if (isCreds(v)) return { list: [{ room: v.room, key: v.key }], active: v.room }
+  } catch {
+    /* corrupt → ignore */
+  }
+  return { list: [], active: null }
+}
+
+function storeTabSessions(t: TabSessions): void {
+  try {
+    if (t.list.length) sessionStorage.setItem(SS_KEY, JSON.stringify(t))
+    else sessionStorage.removeItem(SS_KEY)
+    sessionStorage.removeItem(LEGACY_KEY)
   } catch {
     /* storage disabled: refresh just shows the lobby */
   }
 }
 
-export function loadTabSession(): StoredSession | null {
-  try {
-    const raw = sessionStorage.getItem(SS_KEY)
-    if (!raw) return null
-    const v = JSON.parse(raw) as Partial<StoredSession>
-    if (typeof v.room === 'string' && typeof v.key === 'string') {
-      return { room: v.room, key: v.key }
-    }
-  } catch {
-    /* corrupt → ignore */
-  }
-  return null
+/** Adds (or updates) an open session; keeps its local label. */
+export function saveTabSession(s: Credentials): void {
+  const t = loadTabSessions()
+  const i = t.list.findIndex((c) => c.room === s.room)
+  if (i >= 0) t.list[i] = { ...t.list[i], room: s.room, key: s.key }
+  else t.list.push({ room: s.room, key: s.key })
+  t.active ??= s.room
+  storeTabSessions(t)
 }
 
+/** The session on screen (restored first after a refresh). */
+export function setActiveTabSession(room: string): void {
+  const t = loadTabSessions()
+  if (t.list.some((c) => c.room === room)) storeTabSessions({ ...t, active: room })
+}
+
+export function setTabSessionLabel(room: string, label: string): void {
+  const t = loadTabSessions()
+  const c = t.list.find((x) => x.room === room)
+  if (!c) return
+  const l = label.trim().slice(0, 32)
+  if (l) c.label = l
+  else delete c.label
+  storeTabSessions(t)
+}
+
+/** Forgets one session (left or ended); the others stay. */
+export function removeTabSession(room: string): void {
+  const t = loadTabSessions()
+  const list = t.list.filter((c) => c.room !== room)
+  storeTabSessions({ list, active: t.active === room ? (list[0]?.room ?? null) : t.active })
+}
+
+/** The session to restore first, if any. */
+export function loadTabSession(): StoredSession | null {
+  const t = loadTabSessions()
+  return t.list.find((c) => c.room === t.active) ?? t.list[0] ?? null
+}
+
+/** Forgets every open session of this tab. */
 export function clearTabSession(): void {
   try {
     sessionStorage.removeItem(SS_KEY)
-    sessionStorage.clear()
+    sessionStorage.removeItem(LEGACY_KEY)
   } catch {
     /* ignore */
   }

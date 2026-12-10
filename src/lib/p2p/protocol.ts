@@ -7,6 +7,7 @@ import { isValidItemMeta, type ItemMeta } from '../transfers/items'
  * different epochs, the older one (ties: smaller id) wins and the other converges.
  * `hello.ended` lists epochs the sender saw ended, so stale devices can't revive them.
  */
+export type ByeReason = 'away' | 'leave'
 export type ReceiptAction = 'copied' | 'saved'
 
 /** "Copied / saved by <device>" on an item. One per (item, device, action); the latest wins. */
@@ -26,6 +27,11 @@ export type CtlMessage =
   | { t: 'end'; epoch: string }
   /** this device copied / saved an item; the device is the Trystero-authenticated sender */
   | { t: 'receipt'; itemId: string; action: ReceiptAction; at: number; name: string }
+  /**
+   * This tab is going away. `away`: page closing or reloading (it may be back in seconds);
+   * `leave`: the user left the session on this device. Receivers drop the connection at once.
+   */
+  | { t: 'bye'; reason: ByeReason }
 
 const isAction = (v: unknown): v is ReceiptAction => v === 'copied' || v === 'saved'
 const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
@@ -86,6 +92,8 @@ export function parseCtl(v: unknown): CtlMessage | null {
       return shortStr(m.itemId, 64) && isAction(m.action) && isTime(m.at) && shortStr(m.name, 48)
         ? { t: 'receipt', itemId: m.itemId, action: m.action, at: m.at, name: m.name }
         : null
+    case 'bye':
+      return m.reason === 'away' || m.reason === 'leave' ? { t: 'bye', reason: m.reason } : null
     default:
       return null
   }

@@ -1,5 +1,5 @@
 import { joinRoom, type Room, type JsonValue } from 'trystero'
-import { APP_ID, iceConfig } from '../config'
+import { APP_ID, RELAY_REDUNDANCY, iceConfig } from '../config'
 import type { ChunkRequest, CtlMessage, DeviceProfile, DigestRequest } from './protocol'
 
 export type PathKind = 'lan' | 'p2p' | 'relayed' | 'unknown'
@@ -25,12 +25,22 @@ export function openRoom(room: string, passcode: string): RoomHandles {
       appId: APP_ID,
       password: passcode,
       ...iceConfig(),
+      relayConfig: { redundancy: RELAY_REDUNDANCY },
       // Per-profile persistent identity: survives refresh, so a device keeps its userId.
       identity: 'local',
     },
     room,
   )
   return { room: r, ctl: makeCtl(r), chunk: makeChunk(r), digest: makeDigest(r), profile: makeProfile(r) }
+}
+
+/** Closes a peer's connection so Trystero treats it as stale and accepts a fresh handshake at once. */
+export function closePeer(room: Room, peerId: string): void {
+  try {
+    room.getPeers()[peerId]?.connection?.close()
+  } catch {
+    /* already closed */
+  }
 }
 
 export const asCtl = (m: CtlMessage): JsonValue => m as unknown as JsonValue

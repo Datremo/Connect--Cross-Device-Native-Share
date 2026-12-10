@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { AlertTriangle, FolderInput, HardDriveDownload, ShieldCheck, Upload } from 'lucide-react'
+import { AlertTriangle, FolderInput, HardDriveDownload, RotateCw, ShieldCheck, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import type { SessionController } from '../lib/session/controller'
 import { SessionContext, useController, useSession } from '../lib/session/store'
@@ -13,10 +13,12 @@ import { Button } from './ui/button'
 import { ConsequenceList } from './kit'
 import { useDispatchIngest } from './dispatch'
 import { SessionUiContext, type PreviewTarget, type SessionUi } from './sessionUi'
+import { useSessions } from './sessions'
 
 const Lightbox = lazy(() => import('./Lightbox'))
 const PairSheet = lazy(() => import('./PairSheet'))
 const FolderSheet = lazy(() => import('./FolderSheet'))
+const TextViewerModal = lazy(() => import('./TextViewerModal'))
 
 export type { PreviewTarget }
 
@@ -44,6 +46,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
   const s = useSession()
   const dispatch = useDispatchIngest()
   const [preview, setPreview] = useState<PreviewTarget | null>(null)
+  const [reading, setReading] = useState<string | null>(null)
   const [pairOpen, setPairOpen] = useState(false)
   const [folder, setFolder] = useState<string | null>(null)
   // lazy sheets stay mounted after first use so their close animation can play
@@ -73,6 +76,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
         setMounted((m) => ({ ...m, folder: true }))
         setFolder(id)
       },
+      openText: setReading,
     }),
     [],
   )
@@ -89,10 +93,12 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
             toast.success(`${e.label} connected`)
             say(`${e.label} connected`)
             break
-          case 'device-left':
-            toast(`${e.label} disconnected`)
-            say(`${e.label} disconnected`)
+          case 'device-left': {
+            const msg = e.left ? `${e.label} left the session` : `${e.label} disconnected`
+            toast(msg)
+            say(msg)
             break
+          }
           case 'item-received':
             say(`Received ${e.title} from ${e.from}`)
             break
@@ -127,7 +133,18 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
 
   // Whole-window drag & drop.
   useEffect(() => {
-    const hasFiles = (e: DragEvent) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')
+    // Files, plus links / images / text dragged from another tab or window. Drags that start
+    // on this page (a card's image, selected text) and drops into a text field are left alone.
+    let internal = false
+    const start = () => {
+      internal = true
+    }
+    const end = () => {
+      internal = false
+    }
+    const DROP_TYPES = ['Files', 'text/uri-list', 'text/plain', 'text/html']
+    const hasFiles = (e: DragEvent) =>
+      !internal && !!e.dataTransfer && Array.from(e.dataTransfer.types).some((t) => DROP_TYPES.includes(t)) && !(e.type === 'drop' && isEditable(e.target))
     const enter = (e: DragEvent) => {
       if (!hasFiles(e)) return
       e.preventDefault()
@@ -152,14 +169,18 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
       if (!canSend) return lockedToast()
       const read = snapshotDrop(e.dataTransfer) // must run synchronously in the event
       void read()
-        .then(dispatch)
+        .then((ing) => !isEmptyIngest(ing) && dispatch(ing))
         .catch(() => toast.error('Couldn’t read the dropped items. Try the Files button.'))
     }
+    window.addEventListener('dragstart', start)
+    window.addEventListener('dragend', end)
     window.addEventListener('dragenter', enter)
     window.addEventListener('dragover', over)
     window.addEventListener('dragleave', leave)
     window.addEventListener('drop', drop)
     return () => {
+      window.removeEventListener('dragstart', start)
+      window.removeEventListener('dragend', end)
       window.removeEventListener('dragenter', enter)
       window.removeEventListener('dragover', over)
       window.removeEventListener('dragleave', leave)
@@ -182,7 +203,8 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  if (s.status === 'ended') return <EndedScreen by={s.endedBy} onExit={onExit} />
+  // Leave (rejoin any time) goes straight back to the lobby; the wipes show what happened
+  if (s.status === 'ended') return s.endedBy === 'paused' ? <ExitNow onExit={onExit} /> : <EndedScreen by={s.endedBy} onExit={onExit} />
 
   return (
     <SessionUiContext.Provider value={ui}>
@@ -210,7 +232,18 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
                 ) : (
                   <AlertTriangle size={18} className="mt-0.5 shrink-0 text-caution" aria-hidden />
                 )}
-                {s.issue.message}
+                <span className="min-w-0 flex-1">{s.issue.message}</span>
+                {(s.issue.kind === 'connect' || s.issue.kind === 'relay') && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="-my-1 h-8 shrink-0 rounded-full bg-white px-3 text-[13px] font-semibold"
+                    disabled={s.status === 'reconnecting'}
+                    onClick={() => void c.reconnect()}
+                  >
+                    <RotateCw aria-hidden /> Retry now
+                  </Button>
+                )}
               </motion.div>
             )}
           </AnimatePresence>
@@ -249,6 +282,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
 
         <Suspense fallback={null}>
           {preview && <Lightbox target={preview} onClose={() => setPreview(null)} />}
+          {reading && <TextViewerModal key={reading} itemId={reading} onClose={() => setReading(null)} />}
           {mounted.pair && <PairSheet open={pairOpen} onOpenChange={setPairOpen} />}
           {mounted.folder && <FolderSheet itemId={folder} onClose={() => setFolder(null)} />}
         </Suspense>
@@ -259,6 +293,8 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
 
 function EndedScreen({ by, onExit }: { by: string | null; onExit: () => void }) {
   const left = by === 'left'
+  // other sessions of this tab keep running: the button goes back to them
+  const others = (useSessions()?.list.length ?? 1) > 1
   return (
     <div className="relative grid min-h-dvh place-items-center px-4 text-[#111A35]">
       <div className="pointer-events-none fixed inset-0 overflow-hidden bg-[#F7F9FF]" aria-hidden>
@@ -275,11 +311,11 @@ function EndedScreen({ by, onExit }: { by: string | null; onExit: () => void }) 
           <ShieldCheck size={26} aria-hidden />
         </span>
         <h1 className="text-[24px] leading-tight font-bold tracking-[-0.03em] text-balance">
-          {left ? 'You’re logged out of this device' : 'Session ended and wiped'}
+          {left ? 'Session ended on this device' : 'Session ended and wiped'}
         </h1>
         <p className="mt-2 text-[15px] text-ink-2">
           {left
-            ? 'Its copy is erased. The session continues on your other devices.'
+            ? 'Its copy is wiped. The session continues on your other devices.'
             : by === 'you'
               ? 'You ended it on every connected device.'
               : `${by ?? 'Another device'} ended it on every connected device.`}
@@ -288,9 +324,18 @@ function EndedScreen({ by, onExit }: { by: string | null; onExit: () => void }) 
           <ConsequenceList tone="live" items={['Peer connections closed', 'Memory and previews released', 'Encrypted local copy deleted', 'Codes cleared from this tab']} />
         </div>
         <Button size="lg" className="mt-7 h-[54px] w-full rounded-[16px] text-[16px] font-semibold" onClick={onExit}>
-          <img src="/assets/connect-logo.png" alt="" width={22} height={22} className="size-[22px] rounded-[6px]" /> Start or join a session
+          <img src="/assets/connect-logo.png" alt="" width={22} height={22} className="size-[22px] rounded-[6px]" /> {others ? 'Back to your other sessions' : 'Start or join a session'}
         </Button>
       </motion.div>
     </div>
   )
+}
+
+/** Leave: back to the lobby right away (nothing was wiped, so there is nothing to report). */
+function ExitNow({ onExit }: { onExit: () => void }) {
+  useEffect(() => {
+    onExit()
+    toast('You left the session', { id: 'left-session', description: 'Join again with the same codes to pick up where you left off.' })
+  }, [onExit])
+  return <div className="min-h-dvh bg-canvas" />
 }

@@ -35,13 +35,24 @@ const list = (v: string | undefined): string[] =>
     .map((s) => s.trim())
     .filter(Boolean)
 
-/** ICE configuration from optional VITE_* env vars. Unset → Trystero's default STUN (Google + Cloudflare). */
-export function iceConfig(): { rtcConfig?: RTCConfiguration; turnConfig?: TurnServerConfig[] } {
+/**
+ * Free public STUN (no account, no credentials): two Google endpoints plus Cloudflare.
+ * A short list keeps candidate gathering fast; more servers only add duplicate candidates.
+ */
+const PUBLIC_STUN = ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478']
+
+/**
+ * ICE configuration. Public STUN by default (`VITE_STUN_URL` overrides it), with a small
+ * candidate pool so gathering starts when the connection object is created rather than
+ * when the offer is made. A TURN relay is optional (`VITE_TURN_*`); nothing needs it set.
+ */
+export function iceConfig(): { rtcConfig: RTCConfiguration; turnConfig?: TurnServerConfig[] } {
   const env = import.meta.env
   const stun = list(env.VITE_STUN_URL as string | undefined)
   const turn = list(env.VITE_TURN_URL as string | undefined)
-  const out: { rtcConfig?: RTCConfiguration; turnConfig?: TurnServerConfig[] } = {}
-  if (stun.length) out.rtcConfig = { iceServers: stun.map((urls) => ({ urls })) }
+  const out: { rtcConfig: RTCConfiguration; turnConfig?: TurnServerConfig[] } = {
+    rtcConfig: { iceServers: (stun.length ? stun : PUBLIC_STUN).map((urls) => ({ urls })), iceCandidatePoolSize: 4 },
+  }
   if (turn.length) {
     out.turnConfig = [
       {
@@ -53,5 +64,12 @@ export function iceConfig(): { rtcConfig?: RTCConfiguration; turnConfig?: TurnSe
   }
   return out
 }
+
+/**
+ * Nostr relays used for signaling (WSS on port 443, which office networks allow like any
+ * HTTPS site). Trystero picks this many from its public list, the same ones on every
+ * device for this app id; one more than its default of 5 leaves headroom when a relay is down.
+ */
+export const RELAY_REDUNDANCY = 6
 
 export const hasTurn = (): boolean => list(import.meta.env.VITE_TURN_URL as string | undefined).length > 0

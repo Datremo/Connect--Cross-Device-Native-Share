@@ -27,6 +27,17 @@ export function revokeObjectUrl(key: string, prefix = false): void {
   }
 }
 
+/**
+ * Revokes the URLs of these items only (keys `itemId` and `itemId:…`). Used when one of
+ * several open sessions is left or wiped, so the others keep their previews.
+ */
+export function revokeObjectUrlsFor(itemIds: Iterable<string>): void {
+  for (const id of itemIds) {
+    revokeObjectUrl(id, true)
+    revokeObjectUrl(id)
+  }
+}
+
 export function revokeAllObjectUrls(): number {
   const n = urls.size
   for (const url of urls.values()) URL.revokeObjectURL(url)

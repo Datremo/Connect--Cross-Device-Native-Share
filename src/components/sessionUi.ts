@@ -10,6 +10,8 @@ export interface SessionUi {
   openPair: () => void
   openPreview: (t: PreviewTarget) => void
   openFolder: (itemId: string) => void
+  /** full-text reader with selective copy */
+  openText: (itemId: string) => void
 }
 
 export const SessionUiContext = createContext<SessionUi | null>(null)
