@@ -1,8 +1,8 @@
-import { useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Check, ChevronDown, CloudDownload, LogOut, MoreHorizontal, MoreVertical, Pencil, Plus, Power, QrCode, Radio, Trash2, Users, X, type LucideIcon } from 'lucide-react'
 import { buildJoinLink } from '../lib/p2p/credentials'
 import { useController, useSession } from '../lib/session/store'
-import type { ConnStatus, DeviceView, PeerView } from '../lib/session/controller'
+import type { ConnDiag, ConnStatus, DeviceView, PeerView } from '../lib/session/controller'
 import { Button } from './ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { Separator } from './ui/separator'
@@ -562,8 +562,82 @@ export function DevicesPanel({ devices }: { devices: DeviceView[] }) {
       <p className="flex items-center gap-1.5 px-3 pt-1.5 pb-0.5 text-[12.5px] text-ink-2">
         <Radio size={13} aria-hidden /> Content never touches a server unless it shows as relayed.
       </p>
+      <ConnectionDiagnostics />
       <SafetyCode compact className="mx-1 mt-2" />
     </div>
+  )
+}
+
+/* ------------------------------------------------------------------ live connection readout */
+
+const secs = (ms: number) => (ms < 1_000 ? `${Math.round(ms)} ms` : ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`)
+const PATH_TEXT = { lan: 'Direct LAN', p2p: 'Direct P2P (STUN)', relayed: 'Relayed (TURN)', unknown: 'Connected' } as const
+
+function diagLines(d: ConnDiag): { label: string; text: string; tone: string }[] {
+  const ok = 'text-live-ink'
+  const warn = 'text-caution'
+  const plain = 'text-ink-2'
+  const r = d.relays
+  const signaling =
+    r.open === 0
+      ? { text: `Waiting on relays… (0/${r.total} connected)`, tone: warn }
+      : r.silent > 0
+        ? { text: `${r.open - r.silent}/${r.total} relays answering · ${r.silent} silent`, tone: warn }
+        : { text: `Relays ready (${r.open}/${r.total} connected${r.readyMs !== null ? ` · ${secs(r.readyMs)}` : ''})`, tone: ok }
+  const discovery =
+    d.foundMs !== null
+      ? { text: d.foundMs <= 120_000 ? `Peer found in ${secs(d.foundMs)}` : 'Peer found when it arrived', tone: ok }
+      : d.peers > 0
+        ? { text: 'Peer connected', tone: ok }
+        : r.open === 0
+          ? { text: 'Waiting on relay…', tone: warn }
+          : { text: 'Listening for the other device…', tone: plain }
+  const cands = d.ice.local.length ? ` · ${d.ice.local.join('/')}${d.ice.remote.length ? ` ↔ ${d.ice.remote.join('/')}` : ''}` : ''
+  const ice =
+    d.ice.state === 'connected'
+      ? { text: `${PATH_TEXT[d.ice.path ?? 'unknown']}${cands}${d.ice.setupMs !== null ? ` · set up in ${secs(d.ice.setupMs)}` : ''}`, tone: d.ice.path === 'relayed' ? warn : ok }
+      : d.ice.blocked
+        ? { text: `ICE blocked by carrier NAT${cands} · no TURN set`, tone: warn }
+        : d.ice.state === 'new' || d.ice.state === 'connecting'
+          ? { text: `ICE checking…${cands}`, tone: plain }
+          : { text: 'No connection yet', tone: plain }
+  return [
+    { label: 'Signaling', ...signaling },
+    { label: 'Discovery', ...discovery },
+    { label: 'Path & ICE', ...ice },
+  ]
+}
+
+/** Three live lines from the relay sockets and RTCPeerConnection.getStats(), refreshed every 1.5 s while shown. */
+function ConnectionDiagnostics() {
+  const c = useController()
+  const [d, setD] = useState<ConnDiag | null>(null)
+  useEffect(() => {
+    let alive = true
+    const run = () =>
+      void c
+        .diagnostics()
+        .then((v) => alive && setD(v))
+        .catch(() => undefined)
+    run()
+    const t = setInterval(run, 1_500)
+    return () => {
+      alive = false
+      clearInterval(t)
+    }
+  }, [c])
+  if (!d) return null
+  return (
+    <dl aria-label="Connection details" className="mx-1 mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-[14px] bg-mist px-3 py-2.5 text-[12px] leading-[1.45]">
+      {diagLines(d).map((l) => (
+        <div key={l.label} className="contents">
+          <dt className="text-ink-3">{l.label}</dt>
+          <dd className={cn('tabular min-w-0 break-words', l.tone)}>
+            {l.text}
+          </dd>
+        </div>
+      ))}
+    </dl>
   )
 }
 

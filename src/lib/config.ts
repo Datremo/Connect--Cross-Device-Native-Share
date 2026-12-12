@@ -36,10 +36,12 @@ const list = (v: string | undefined): string[] =>
     .filter(Boolean)
 
 /**
- * Free public STUN (no account, no credentials): two Google endpoints plus Cloudflare.
- * A short list keeps candidate gathering fast; more servers only add duplicate candidates.
+ * Free public STUN (no account, no credentials): one Google and one Cloudflare endpoint,
+ * both anycast, dual-stack and globally replicated. Two independent operators is enough
+ * for a server-reflexive candidate; every extra server is another binding request per
+ * network interface (IPv4 + IPv6 on mobile data) and only duplicates candidates.
  */
-const PUBLIC_STUN = ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478']
+const PUBLIC_STUN = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478']
 
 /**
  * ICE configuration. Public STUN by default (`VITE_STUN_URL` overrides it), with a small

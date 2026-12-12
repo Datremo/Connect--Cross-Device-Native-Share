@@ -19,12 +19,20 @@ const makeDigest = (room: Room) => room.makeAction<JsonValue, ArrayBuffer>('dige
 
 const makeProfile = (room: Room) => room.makeUserState<JsonValue>('profile', null, { maxBytes: 1024 })
 
-export function openRoom(room: string, passcode: string): RoomHandles {
+/**
+ * Joins the Trystero room. `rtc` is the session's tracked RTCPeerConnection class
+ * (IceWatch.Rtc), so the session sees every handshake Trystero starts.
+ */
+export function openRoom(room: string, passcode: string, rtc?: typeof RTCPeerConnection): RoomHandles {
   const r = joinRoom(
     {
       appId: APP_ID,
       password: passcode,
       ...iceConfig(),
+      // candidates go out as they are found, never after waiting for gathering to finish
+      // (Trystero's default; stated so a future default change can't add a 15 s gather wait)
+      trickleIce: true,
+      rtcPolyfill: rtc,
       relayConfig: { redundancy: RELAY_REDUNDANCY },
       // Per-profile persistent identity: survives refresh, so a device keeps its userId.
       identity: 'local',

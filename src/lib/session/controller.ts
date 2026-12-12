@@ -18,6 +18,7 @@ import { isChunkRequest, isDigestRequest, parseCtl, type ByeReason, type CtlMess
 import { safetyFingerprint, type Fingerprint } from '../p2p/fingerprint'
 import { BulkError, BulkHub, type BulkSource } from '../p2p/bulk'
 import { asChunkReq, asCtl, asDigestReq, asProfile, closePeer, detectPath, openRoom, type PathKind, type RoomHandles } from '../p2p/room'
+import { IceWatch, candidateTypes, firstRelayOpen, probeRelays, refreshRelays, relaySnapshot, relaysUnhealthy } from '../p2p/netwatch'
 import { holdSessionLock, sessionLockName, startHeartbeat } from './keepAlive'
 import { sessionTag } from '../storage/crypto'
 import { SessionCache, type CachedState } from '../storage/sessionCache'
@@ -41,6 +42,26 @@ export interface PeerView {
   peerId: string
   latency: number | null
   path: PathKind
+}
+
+/** Live connection readout (devices popover). Times in ms. */
+export interface ConnDiag {
+  /** silent: open sockets that missed two liveness probes in a row */
+  relays: { total: number; open: number; silent: number; rttMs: number | null; readyMs: number | null }
+  /** a device was found this long after the current join started (null: none yet) */
+  foundMs: number | null
+  peers: number
+  ice: {
+    state: RTCPeerConnectionState | null
+    path: PathKind | null
+    /** candidate types gathered here / offered by the other side */
+    local: string[]
+    remote: string[]
+    /** from the other side's offer/answer to connected */
+    setupMs: number | null
+    /** found the device but no direct path in the last minute */
+    blocked: boolean
+  }
 }
 
 export interface DeviceView {
@@ -200,11 +221,29 @@ const AUTO_PRELOAD_KEY = 'cb.autopreload'
 /** A device that drops and returns within this window (refresh, app switch) gets no left / joined toasts. */
 const LEAVE_GRACE_MS = 12_000
 
-/** Alone and visible this long → rejoin; the gap grows ×1.5 up to the max while nobody answers. */
-const REJOIN_FIRST_MS = 8_000
-const REJOIN_MAX_MS = 30_000
-/** in a background tab, rejoin less often (the other device's return still reaches us via the relays) */
-const REJOIN_HIDDEN_MAX_MS = 60_000
+/**
+ * Alone (e.g. waiting for a phone to scan the QR code): re-announce by rejoining this often
+ * during the "pairing window" (after boot, after losing every peer, whenever the tab comes
+ * to the front), then less often. A rejoin publishes Trystero's quick announcement burst
+ * (~5 events per relay), so it is kept well under public relays' posting limits: a relay
+ * that rate-limits puts every room of the tab on a 60 s+ cooldown.
+ */
+const WAIT_FAST_MS = 15_000
+const WAIT_FAST_WINDOW_MS = 180_000
+const WAIT_SLOW_MS = 30_000
+/** in a background tab (the other device's arrival still reaches us via the relays) */
+const WAIT_HIDDEN_MS = 60_000
+/** while alone, check that the relay sockets still carry traffic this often */
+const RELAY_CHECK_MS = 12_000
+/**
+ * A found device whose ICE has not connected this long after its offer/answer arrived:
+ * drop the attempt and redial (rejoin) instead of waiting out Chrome's ~30 s ICE failure
+ * and Trystero's 23 s handshake TTL. At most ICE_REDIALS_MAX per ICE_REDIAL_WINDOW_MS:
+ * when no direct path exists (both sides behind strict NAT, no TURN) retrying can't help.
+ */
+const ICE_STUCK_MS = 9_000
+const ICE_REDIALS_MAX = 3
+const ICE_REDIAL_WINDOW_MS = 120_000
 /**
  * Right after losing every peer: rejoin after these gaps (from the previous attempt), then
  * every 8 s for RECOVER_WINDOW_MS. Shorter gaps would cut off a handshake still in flight:
@@ -384,8 +423,23 @@ export class SessionController extends Emitter {
   private booted = false
   private bootedAt = 0
   private quietReconnect = false
-  /** how long to sit alone before rejoining (grows while nobody answers) */
-  private rejoinGap = REJOIN_FIRST_MS
+  /** fast re-announcing while alone until this time (the "pairing window") */
+  private fastUntil = 0
+  /** every RTCPeerConnection Trystero makes for this session (handshakes, timings, candidates) */
+  private ice = new IceWatch()
+  /** when the current room join started, and how long until a relay socket was open */
+  private connectStartedAt = 0
+  private relayReadyMs: number | null = null
+  private lastRelayCheck = 0
+  private lastRelayRefresh = 0
+  /** times of automatic redials after a stuck ICE handshake */
+  private iceRedials: number[] = []
+  /**
+   * peer ids that left recently. Relays replay the last 60 s of events to every new
+   * subscription, so after a rejoin we may answer such a peer's old offer; its ICE then
+   * fails, which is not a real "could not connect".
+   */
+  private departed = new Map<string, number>()
   private early: (() => void)[] = []
   /** heartbeat ticks (3 s, from a worker so background tabs keep the pace) */
   private ticks = 0
@@ -495,6 +549,7 @@ export class SessionController extends Emitter {
     this.status = navigator.onLine ? 'waiting' : 'offline'
     this.booted = true
     this.bootedAt = Date.now()
+    this.fastUntil = this.bootedAt + WAIT_FAST_WINDOW_MS
     for (const fn of this.early.splice(0)) fn()
     this.changed()
     // the safety code is another 600k-round PBKDF2: derived after the room key and
@@ -512,8 +567,14 @@ export class SessionController extends Emitter {
   }
 
   private connect(): void {
-    const h = openRoom(this.room, this.passcode)
+    this.ice.register()
+    const h = openRoom(this.room, this.passcode, this.ice.Rtc)
     this.handles = h
+    this.connectStartedAt = Date.now()
+    this.relayReadyMs = null
+    void firstRelayOpen().then((ms) => {
+      if (this.handles === h) this.relayReadyMs = ms === null ? null : Math.round(ms)
+    })
     this.bulk = new BulkHub((peerId, key) => this.bulkSource(peerId, key))
     const { room, ctl, chunk, profile } = h
 
@@ -523,12 +584,17 @@ export class SessionController extends Emitter {
       room.onError((err) => {
         if (err.code === 'decrypt-failed') this.lastDecryptFail = Date.now()
         else if (err.code === 'peer-connect-failed') {
+          const leftAt = this.departed.get(err.peerId)
+          if (leftAt !== undefined && Date.now() - leftAt < 90_000) return // a replayed offer from a device that left
           this.lastConnectFail = Date.now()
           // Found the other device but ICE failed. Two quick automatic retries (a fresh
           // handshake often picks a path that works); after that the banner offers Retry now.
           if (this.peers.size === 0 && this.connectRetries < 2) {
             this.connectRetries++
-            setTimeout(() => this.peers.size === 0 && void this.reconnect(), 1_000 * this.connectRetries)
+            setTimeout(() => {
+              // not over a fresh attempt (a stuck-ICE redial may have just started one)
+              if (this.peers.size === 0 && Date.now() - this.lastReconnect > 3_000 && !this.ice.handshaking()) void this.reconnect()
+            }, 1_000 * this.connectRetries)
           }
         }
         else if (err.code === 'relay-failed') this.lastRelayFail = Date.now()
@@ -636,13 +702,16 @@ export class SessionController extends Emitter {
     // the installed app's 24 h "stay signed in" window counts from last use
     if (document.visibilityState === 'hidden') void rememberDevice({ room: this.room, key: this.passcode })
     if (document.visibilityState !== 'visible') return
+    this.fastUntil = Date.now() + WAIT_FAST_WINDOW_MS
     // Android drops data channels while backgrounded, and a dead connection still
     // counts as a peer until ICE gives up (often 15–30 s). Probe instead of waiting.
     void this.probePeers()
   }
 
   private onFocus = () => {
-    if (document.visibilityState === 'visible') void this.probePeers()
+    if (document.visibilityState !== 'visible') return
+    this.fastUntil = Date.now() + WAIT_FAST_WINDOW_MS
+    void this.probePeers()
   }
 
   /**
@@ -656,7 +725,7 @@ export class SessionController extends Emitter {
     if (this.disposed || !h || this.reconnecting || !navigator.onLine || now - this.lastProbe < 1_500) return
     this.lastProbe = now
     if (this.peers.size === 0) {
-      if (this.hadPeers && !this.aloneOnPurpose && now - this.lastReconnect > 3_000) {
+      if (this.hadPeers && !this.aloneOnPurpose && now - this.lastReconnect > 3_000 && !this.ice.handshaking()) {
         this.recoverStep = 0
         void this.reconnect()
       }
@@ -720,26 +789,108 @@ export class SessionController extends Emitter {
 
   private watchdog = () => {
     if (this.disposed || !navigator.onLine) return
+    // which pending handshakes hear the other side (used from the next tick on)
+    void this.ice.refreshLife()
     const now = Date.now()
     const visible = document.visibilityState === 'visible'
     if (this.peers.size > 0) {
-      this.rejoinGap = REJOIN_FIRST_MS
       this.recoverStep = 0
     } else if (this.booted && !this.reconnecting) {
-      // Alone. After its first few quick announcements Trystero only re-announces every
-      // 60 s, so a device that missed them (it was backgrounded, or a relay hiccuped)
-      // could wait a minute. Rejoining restarts the quick announcements; the room key is
-      // cached, so it costs no new PBKDF2.
+      if (this.redialStuckIce(now)) return this.updateWakeLock()
+      // A found device is mid-handshake (STUN + ICE checks on mobile data can take several
+      // seconds): never cut it off with a rejoin.
+      if (this.ice.handshaking()) return this.updateWakeLock()
+      // A device that just scanned the QR code announces itself within a second; we hear it
+      // only if our relay sockets still work. Trystero never checks that, so we do.
+      if (now - this.lastRelayCheck >= RELAY_CHECK_MS) {
+        this.lastRelayCheck = now
+        void this.checkRelays()
+      }
+      // After its first quick announcements Trystero only re-announces every 60 s, so a
+      // device that missed them could wait a minute. Rejoining restarts the quick
+      // announcements; the room key is cached, so it costs no new PBKDF2.
       const recovering = this.hadPeers && !this.aloneOnPurpose && now - this.lastPeerSeen < RECOVER_WINDOW_MS
-      const gap = recovering ? RECOVER_GAPS_MS[Math.min(this.recoverStep, RECOVER_GAPS_MS.length - 1)]! : this.rejoinGap
-      if (now - Math.max(this.lastPeerSeen, this.lastReconnect, this.bootedAt) > gap) {
+      const gap = recovering
+        ? RECOVER_GAPS_MS[Math.min(this.recoverStep, RECOVER_GAPS_MS.length - 1)]!
+        : now < this.fastUntil
+          ? WAIT_FAST_MS
+          : visible
+            ? WAIT_SLOW_MS
+            : WAIT_HIDDEN_MS
+      if (now - Math.max(this.lastPeerSeen, this.lastReconnect, this.bootedAt, this.lastRelayRefresh) > gap) {
         if (recovering) this.recoverStep++
-        else this.rejoinGap = Math.min(this.rejoinGap * 1.5, visible ? REJOIN_MAX_MS : REJOIN_HIDDEN_MAX_MS)
         // a device that is simply alone keeps saying "Waiting"; one that lost its peers shows the rejoin
         void this.reconnect(!recovering)
       }
     }
     this.updateWakeLock()
+  }
+
+  /**
+   * Relay sockets silently dropped by a proxy or carrier NAT look open but deliver nothing.
+   * If one stops answering (or none is open), swap them all for fresh sockets: that also
+   * resubscribes and re-announces this room, so it replaces this cycle's rejoin.
+   */
+  private async checkRelays(): Promise<void> {
+    const health = await probeRelays()
+    if (this.disposed || this.peers.size > 0 || this.ice.handshaking() || !relaysUnhealthy(health)) return
+    if (refreshRelays()) {
+      this.lastRelayRefresh = Date.now()
+      this.changed()
+    }
+  }
+
+  /**
+   * ICE stuck in checking with a found, live device (it sends STUN checks, yet no candidate
+   * pair works): close the
+   * attempt and rejoin for a fresh offer within ~10 s. Trystero 0.27 can't restart ICE on a
+   * live attempt (the answering side ignores a second offer until its 23 s TTL ends), so a
+   * clean redial is the fast path. Only while alone: a rejoin would drop connected devices.
+   */
+  private redialStuckIce(now: number): boolean {
+    const stuck = this.ice.stuck(ICE_STUCK_MS)
+    if (!stuck.length) return false
+    this.iceRedials = this.iceRedials.filter((t) => now - t < ICE_REDIAL_WINDOW_MS)
+    for (const t of stuck) {
+      t.endedAt ??= now
+      try {
+        t.pc.close()
+      } catch {
+        /* already closed */
+      }
+    }
+    if (this.iceRedials.length >= ICE_REDIALS_MAX) {
+      // no direct path on these networks: say so instead of looping
+      this.lastConnectFail = now
+      this.changed()
+      return false
+    }
+    this.iceRedials.push(now)
+    void this.reconnect(true)
+    return true
+  }
+
+  /** Live connection readout for the devices popover (relays, discovery, ICE path). */
+  async diagnostics(): Promise<ConnDiag> {
+    const snap = relaySnapshot()
+    const health = await probeRelays()
+    const t = this.ice.focus()
+    const connected = t?.pc.connectionState === 'connected'
+    const [types, path] = t ? await Promise.all([candidateTypes(t.pc), connected ? detectPath(t.pc) : Promise.resolve(null)]) : [null, null]
+    const found = this.ice.foundAfter(this.connectStartedAt)
+    return {
+      relays: { total: snap.total, open: snap.open, silent: health.silent, rttMs: health.rttMs, readyMs: this.relayReadyMs },
+      foundMs: found !== null ? found - this.connectStartedAt : null,
+      peers: this.peers.size,
+      ice: {
+        state: t ? t.pc.connectionState : null,
+        path: path ?? null,
+        local: [...new Set([...(types?.local ?? []), ...(t?.local ?? [])])].sort(),
+        remote: (types?.remote ?? []).sort(),
+        setupMs: t?.connectedAt && t.remoteAt ? t.connectedAt - t.remoteAt : null,
+        blocked: this.peers.size === 0 && Date.now() - this.lastConnectFail < 60_000,
+      },
+    }
   }
 
   private pingAll = () => {
@@ -817,11 +968,14 @@ export class SessionController extends Emitter {
     const label = p ? this.displayLabel(p.userId) : '' // before the peer is gone from the device list
     if (!p) return
     this.peers.delete(peerId)
+    this.departed.set(peerId, Date.now())
+    for (const [id, at] of this.departed) if (Date.now() - at > 90_000) this.departed.delete(id)
     this.misses.delete(peerId)
     this.inflight.delete(peerId)
     this.bulk?.drop(peerId)
     for (const set of this.holders.values()) set.delete(peerId)
     this.lastPeerSeen = Date.now()
+    if (this.peers.size === 0) this.fastUntil = this.lastPeerSeen + WAIT_FAST_WINDOW_MS
     if (p && p.userId !== this.selfUserId && ![...this.peers.values()].some((q) => q.userId === p.userId) && this.announced.has(p.userId)) {
       // A refresh or a quick app switch comes back within seconds as a new peer of the
       // same device: only say it left if it stays away (and then no "connected" either).
@@ -1905,6 +2059,7 @@ export class SessionController extends Emitter {
     document.removeEventListener('visibilitychange', this.onVisibility)
     window.removeEventListener('pagehide', this.onPageHide)
     window.removeEventListener('pageshow', this.onPageShow)
+    this.ice.release()
   }
 
   private async teardown(by: string | null): Promise<void> {
