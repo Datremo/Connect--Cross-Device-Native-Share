@@ -32,6 +32,12 @@ export type CtlMessage =
    * `leave`: the user left the session on this device. Receivers drop the connection at once.
    */
   | { t: 'bye'; reason: ByeReason }
+  /**
+   * This device went to the background (app switch, other tab) or came back. While hidden
+   * its OS may pause it, so it can't answer pings: receivers keep it as a device "in the
+   * background" instead of dropping it, and it reconnects quietly on return if it must.
+   */
+  | { t: 'bg'; hidden: boolean }
 
 const isAction = (v: unknown): v is ReceiptAction => v === 'copied' || v === 'saved'
 const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
@@ -94,6 +100,8 @@ export function parseCtl(v: unknown): CtlMessage | null {
         : null
     case 'bye':
       return m.reason === 'away' || m.reason === 'leave' ? { t: 'bye', reason: m.reason } : null
+    case 'bg':
+      return typeof m.hidden === 'boolean' ? { t: 'bg', hidden: m.hidden } : null
     default:
       return null
   }

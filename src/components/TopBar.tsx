@@ -716,7 +716,8 @@ function DeviceRow({ d }: { d: DeviceView }) {
         )}
         <div className="flex flex-wrap items-center gap-x-2 text-[12.5px] text-ink-2">
           <span>{d.self ? (d.peers.length > 0 ? `This device, ${d.peers.length + 1} tabs` : 'This device') : d.browser || 'Browser'}</span>
-          {!d.self && path && <span className={path.tone}>{path.text}</span>}
+          {!d.self && d.away && <span className="text-caution">In the background · syncs when back</span>}
+          {!d.self && !d.away && path && <span className={path.tone}>{path.text}</span>}
           {!d.self && best?.latency != null && <span className="tabular">{best.latency}&nbsp;ms</span>}
         </div>
       </div>

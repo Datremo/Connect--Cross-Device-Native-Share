@@ -206,6 +206,18 @@ export function Composer() {
     </>
   )
 
+  // one chooser for everything that isn't text (phone: drawer, desktop: dialog)
+  const attachSheet = (
+    <Sheet open={attachOpen} onOpenChange={setAttachOpen} title="Share media" description="Everything goes straight to your other devices.">
+      <div className="grid grid-cols-2 gap-2.5 pb-2">
+        <AttachTile icon={Images} label="Photos & videos" tone="bg-brand-tint text-brand-ink" onClick={() => pick(photosRef)} />
+        {mobile && <AttachTile icon={Camera} label="Take a photo" tone="bg-[#f3e8ff] text-[#7e22ce]" onClick={() => pick(cameraRef)} />}
+        <AttachTile icon={FilePlus2} label="Files" tone="bg-[#e0e7ff] text-[#4338ca]" onClick={() => pick(filesRef)} />
+        {dirSupported && <AttachTile icon={FolderPlus} label="Folder" tone="bg-[#fef3c7] text-[#a16207]" onClick={() => pick(folderRef)} />}
+      </div>
+    </Sheet>
+  )
+
   /* ------------------------------------------------------------ phone: inline card */
   if (mobile) {
     return (
@@ -228,21 +240,11 @@ export function Composer() {
               variant="secondary"
               onClick={() => setAttachOpen(true)}
               disabled={disabled}
-              aria-label="Add photos, files or a folder"
+              aria-label="Share media: photos, videos, files or a folder"
               className={cn('h-10 shrink-0 rounded-full px-3 text-[14px] font-semibold', softBtn)}
             >
-              <FilePlus2 aria-hidden className="text-[#2878F0]" /> Files
+              <FilePlus2 aria-hidden className="text-[#2878F0]" /> Share media
             </Button>
-            {dirSupported && (
-              <Button
-                variant="secondary"
-                onClick={() => folderRef.current?.click()}
-                disabled={disabled}
-                className={cn('h-10 shrink-0 rounded-full px-3 text-[14px] font-semibold', softBtn)}
-              >
-                <FolderPlus aria-hidden className="text-[#2878F0]" /> Folder
-              </Button>
-            )}
             <motion.span className="ml-auto inline-flex" animate={{ scale: hasText ? 1 : 0.9 }} transition={{ type: 'spring', stiffness: 420, damping: 30 }}>
               <Button
                 size="icon"
@@ -291,14 +293,7 @@ export function Composer() {
           )}
         </div>
 
-        <Sheet open={attachOpen} onOpenChange={setAttachOpen} title="Send to your devices" description="Everything goes straight to your other devices.">
-          <div className="grid grid-cols-2 gap-2.5 pb-2">
-            <AttachTile icon={Images} label="Photos & videos" tone="bg-brand-tint text-brand-ink" onClick={() => pick(photosRef)} />
-            <AttachTile icon={Camera} label="Take a photo" tone="bg-[#f3e8ff] text-[#7e22ce]" onClick={() => pick(cameraRef)} />
-            <AttachTile icon={FilePlus2} label="Files" tone="bg-[#e0e7ff] text-[#4338ca]" onClick={() => pick(filesRef)} />
-            {dirSupported && <AttachTile icon={FolderPlus} label="Folder" tone="bg-[#fef3c7] text-[#a16207]" onClick={() => pick(folderRef)} />}
-          </div>
-        </Sheet>
+        {attachSheet}
         {inputs}
       </section>
     )
@@ -337,18 +332,17 @@ export function Composer() {
               {reading ? 'Reading…' : 'Paste clipboard'}
             </Button>
           </Hint>
-          <Hint label="Or drop files anywhere on the page">
-            <Button variant="secondary" onClick={() => filesRef.current?.click()} disabled={disabled} className={cn('h-11 rounded-full px-4.5 text-[14.5px] font-semibold', softBtn)}>
-              <FilePlus2 aria-hidden className="text-[#2878F0]" /> Files
+          <Hint label="Photos, videos, files or a folder. Or drop them anywhere on the page">
+            <Button
+              variant="secondary"
+              onClick={() => setAttachOpen(true)}
+              disabled={disabled}
+              aria-label="Share media: photos, videos, files or a folder"
+              className={cn('h-11 rounded-full px-4.5 text-[14.5px] font-semibold', softBtn)}
+            >
+              <FilePlus2 aria-hidden className="text-[#2878F0]" /> Share media
             </Button>
           </Hint>
-          {dirSupported && (
-            <Hint label="Or drop a folder anywhere on the page">
-              <Button variant="secondary" onClick={() => folderRef.current?.click()} disabled={disabled} className={cn('h-11 rounded-full px-4.5 text-[14.5px] font-semibold', softBtn)}>
-                <FolderPlus aria-hidden className="text-[#2878F0]" /> Folder
-              </Button>
-            </Hint>
-          )}
           <div className="ml-auto flex items-center gap-4">
             <span className="hidden items-center gap-1 text-[13px] text-[#56627E] xl:flex" aria-hidden>
               <Kbd>{MOD}</Kbd>
@@ -390,6 +384,7 @@ export function Composer() {
           </div>
         </div>
       </div>
+      {attachSheet}
       {inputs}
     </section>
   )

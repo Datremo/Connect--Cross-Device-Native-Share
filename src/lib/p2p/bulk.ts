@@ -37,10 +37,15 @@ const KIND_DATA = 1
 const KIND_CTL = 2
 const FLAG_LAST = 1
 
-/** Sender pauses at this many queued bytes… */
-export const HIGH_WATER_MARK = 2 * 1024 * 1024
+/**
+ * Sender pauses at this many queued bytes… (Chrome refuses sends past 16 MiB queued.) A
+ * deep queue keeps SCTP fed through main-thread hiccups (a phone rendering progress,
+ * GC): the refill wakes on `bufferedamountlow` while 3 MiB is still queued, so the wire
+ * never waits for JavaScript. It also covers high bandwidth × RTT internet paths.
+ */
+export const HIGH_WATER_MARK = 8 * 1024 * 1024
 /** …and resumes when the browser has drained down to this. */
-export const LOW_WATER_MARK = 512 * 1024
+export const LOW_WATER_MARK = 3 * 1024 * 1024
 /**
  * Disk reads are issued in blocks of about this size: each Blob read costs a fixed
  * round trip to the browser's blob store (measured ~10 ms), so 256 KiB reads cap a
@@ -50,9 +55,9 @@ const READ_BLOCK = 4 * 1024 * 1024
 /** Blocks read ahead while earlier ones are on the wire. */
 const PREFETCH_BLOCKS = 2
 /** Bytes a sender may run ahead of the receiver's disk writer. */
-export const RECEIVE_WINDOW = 8 * 1024 * 1024
+export const RECEIVE_WINDOW = 16 * 1024 * 1024
 /** The receiver re-grants credit after this many consumed bytes (not per chunk). */
-const CREDIT_STEP = 2 * 1024 * 1024
+const CREDIT_STEP = 4 * 1024 * 1024
 /** A transfer with no frame and no consumer progress for this long is abandoned (and resumed elsewhere). */
 const STALL_MS = 30_000
 /** A sender with no credit for this long gives up (the receiver vanished). */

@@ -74,6 +74,8 @@ export interface DeviceView {
   peers: PeerView[]
   /** stable per-device accent (dot next to its name) */
   color: string
+  /** in the background on its side (app switch / other tab): still in the session, may be paused */
+  away: boolean
 }
 
 /** Who copied / saved an item, for the receipt strip. */
@@ -220,6 +222,13 @@ const AUTO_PRELOAD_KEY = 'cb.autopreload'
 
 /** A device that drops and returns within this window (refresh, app switch) gets no left / joined toasts. */
 const LEAVE_GRACE_MS = 12_000
+/**
+ * A device that said it went to the background (app switch on a phone, another tab or app
+ * on a PC) stays in the session this long even if its OS pauses it: listed as "in the
+ * background", never toasted as left, its missed pings not counted. Anything sent meanwhile
+ * waits and syncs the moment it is back.
+ */
+const BACKGROUND_GRACE_MS = 15 * 60_000
 
 /**
  * Alone (e.g. waiting for a phone to scan the QR code): re-announce by rejoining this often
@@ -440,6 +449,13 @@ export class SessionController extends Emitter {
    * fails, which is not a real "could not connect".
    */
   private departed = new Map<string, number>()
+  /** userId → when that device said it went to the background */
+  private backgrounded = new Map<string, number>()
+  /** when this page last became hidden (0 while visible) */
+  private hiddenSince = 0
+  private lastVisibleAt = 0
+  /** how long the last background spell lasted */
+  private wasHiddenFor = 0
   private early: (() => void)[] = []
   /** heartbeat ticks (3 s, from a worker so background tabs keep the pace) */
   private ticks = 0
@@ -699,9 +715,18 @@ export class SessionController extends Emitter {
 
   private onVisibility = () => {
     if (this.disposed) return
-    // the installed app's 24 h "stay signed in" window counts from last use
-    if (document.visibilityState === 'hidden') void rememberDevice({ room: this.room, key: this.passcode })
-    if (document.visibilityState !== 'visible') return
+    const hidden = document.visibilityState === 'hidden'
+    // tell the others first: while hidden this page may be paused and miss their pings
+    if (this.peers.size) this.sendTo(null, { t: 'bg', hidden })
+    if (hidden) {
+      this.hiddenSince = Date.now()
+      // the installed app's 24 h "stay signed in" window counts from last use
+      void rememberDevice({ room: this.room, key: this.passcode })
+      return
+    }
+    this.lastVisibleAt = Date.now()
+    this.wasHiddenFor = this.hiddenSince ? this.lastVisibleAt - this.hiddenSince : 0
+    this.hiddenSince = 0
     this.fastUntil = Date.now() + WAIT_FAST_WINDOW_MS
     // Android drops data channels while backgrounded, and a dead connection still
     // counts as a peer until ICE gives up (often 15–30 s). Probe instead of waiting.
@@ -727,7 +752,7 @@ export class SessionController extends Emitter {
     if (this.peers.size === 0) {
       if (this.hadPeers && !this.aloneOnPurpose && now - this.lastReconnect > 3_000 && !this.ice.handshaking()) {
         this.recoverStep = 0
-        void this.reconnect()
+        void this.reconnect(this.backFromBackground())
       }
       return
     }
@@ -736,12 +761,26 @@ export class SessionController extends Emitter {
     const ids = [...this.peers.keys()]
     const alive = await Promise.all(ids.map((id) => this.isAlive(h, id, 2_500)))
     if (this.disposed || h !== this.handles) return
-    ids.forEach((id, i) => !alive[i] && this.evict(id))
-    if (alive.some(Boolean)) this.pingAll()
+    // a peer that is itself in the background can't answer: keep it
+    const dead = ids.filter((id, i) => !alive[i] && !this.isBackgrounded(this.peers.get(id)?.userId ?? ''))
+    dead.forEach((id) => this.evict(id))
+    if (this.peers.size > 0 && (alive.some(Boolean) || dead.length === 0)) this.pingAll()
     else {
       this.recoverStep = 0
-      void this.reconnect()
+      // back from an app switch: reconnect without a "Reconnecting…" banner
+      void this.reconnect(this.backFromBackground())
     }
+  }
+
+  /** That device said it went to the background, within the grace period. */
+  private isBackgrounded(userId: string): boolean {
+    const at = this.backgrounded.get(userId)
+    return at !== undefined && Date.now() - at < BACKGROUND_GRACE_MS
+  }
+
+  /** This page came back from the background in the last few seconds. */
+  private backFromBackground(): boolean {
+    return this.wasHiddenFor > 0 && Date.now() - this.lastVisibleAt < 10_000
   }
 
   private isAlive(h: RoomHandles, peerId: string, ms: number): Promise<boolean> {
@@ -776,10 +815,15 @@ export class SessionController extends Emitter {
     const h = this.handles
     if (!h || this.reconnecting || this.peers.size === 0) return
     if (this.activeTransfers() > 0 && Date.now() - this.lastProgressAt < 3_000) return
+    // a hidden page may itself be throttled or paused: its ping timings prove nothing.
+    // Dead links are found on return (probePeers) or by ICE itself.
+    if (document.visibilityState === 'hidden') return
     await Promise.all(
       [...this.peers.keys()].map(async (id) => {
         const ok = await this.isAlive(h, id, 5_000)
         if (h !== this.handles || !this.peers.has(id)) return
+        // a device in the background can't answer; it is not gone
+        if (!ok && this.isBackgrounded(this.peers.get(id)!.userId)) return
         const n = ok ? 0 : (this.misses.get(id) ?? 0) + 1
         this.misses.set(id, n)
         if (n >= 2) this.evict(id)
@@ -926,6 +970,9 @@ export class SessionController extends Emitter {
     this.aloneOnPurpose = false
     this.misses.delete(peerId)
     this.leftOnPurpose.delete(userId)
+    // say whether this page is in the background: a device that reconnects while still
+    // hidden stays "away" over there, and a refreshed (visible) page clears an old "away"
+    this.sendTo(peerId, { t: 'bg', hidden: document.visibilityState === 'hidden' })
     // the feed (including anything sent while alone) goes out in hello
     void this.handles?.ctl
       .send(asCtl(this.helloMessage()), { target: peerId })
@@ -985,7 +1032,16 @@ export class SessionController extends Emitter {
         if (this.announced.delete(uid)) this.emitEvent({ type: 'device-left', label, left: this.leftOnPurpose.has(uid) })
       }
       if (this.leftOnPurpose.has(uid)) gone()
-      else setTimeout(gone, LEAVE_GRACE_MS)
+      else {
+        // a device in the background stays listed (paused) instead of "left"
+        const bgAt = this.backgrounded.get(uid)
+        const wait = bgAt !== undefined ? Math.max(LEAVE_GRACE_MS, bgAt + BACKGROUND_GRACE_MS - Date.now()) : LEAVE_GRACE_MS
+        setTimeout(() => {
+          if (this.backgrounded.get(uid) === bgAt) this.backgrounded.delete(uid)
+          gone()
+          this.changed()
+        }, wait)
+      }
     }
     this.changed()
   }
@@ -1140,12 +1196,18 @@ export class SessionController extends Emitter {
         break
       case 'bye':
         // this tab is closing, reloading or leaving: drop its connection now (no zombie)
+        this.backgrounded.delete(userId)
         if (msg.reason === 'leave') this.leftOnPurpose.add(userId)
         this.evict(peerId)
         if (msg.reason === 'leave' && this.peers.size === 0) {
           this.aloneOnPurpose = true
           this.changed()
         }
+        break
+      case 'bg':
+        if (msg.hidden) this.backgrounded.set(userId, Date.now())
+        else this.backgrounded.delete(userId)
+        this.changed()
         break
       case 'receipt':
         // the device is the authenticated sender, never a claim inside the message
@@ -2190,10 +2252,16 @@ export class SessionController extends Emitter {
         self,
         peers,
         color: deviceColor(userId),
+        away: !self && this.isBackgrounded(userId),
       }
     }
     if (selfId) devices.push(mkDevice(selfId, byUser.get(selfId) ?? [], true))
     for (const [userId, peers] of byUser) if (userId !== selfId) devices.push(mkDevice(userId, peers, false))
+    // a device paused in the background may have lost its connection: it is still in the session
+    for (const userId of this.backgrounded.keys()) {
+      if (userId !== selfId && !byUser.has(userId) && this.isBackgrounded(userId)) devices.push(mkDevice(userId, [], false))
+    }
+    const awayOnly = this.peers.size === 0 && devices.some((d) => d.away)
     // identical names (two "Windows PC"s) are numbered in userId order, the same on every device
     const byLabel = new Map<string, DeviceView[]>()
     for (const d of devices) byLabel.set(d.label, [...(byLabel.get(d.label) ?? []), d])
@@ -2241,7 +2309,7 @@ export class SessionController extends Emitter {
       if (!navigator.onLine) status = 'offline'
       else if (this.reconnecting && !this.quietReconnect) status = 'reconnecting'
       else if (!selfId) status = 'starting'
-      else if (this.peers.size > 0) status = 'live'
+      else if (this.peers.size > 0 || awayOnly) status = 'live'
       else if (this.hadPeers && !this.aloneOnPurpose && now - this.lastPeerSeen < 25_000) status = 'reconnecting'
       else status = 'waiting'
     }
