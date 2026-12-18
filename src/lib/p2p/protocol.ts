@@ -2,7 +2,10 @@ import { isValidItemMeta, type ItemMeta } from '../transfers/items'
 
 /**
  * Control messages on the `ctl` action. Every field is validated on receipt.
- * All devices are equal peers: any of them may add, delete or end.
+ * Any device may add or delete. One device is the session's host (the one that started
+ * it, or whoever it handed the role to): only the host's `end`, `kick` and `rekey` are
+ * obeyed. `end` may also carry the host's end proof (the secret behind the `endHash`
+ * everyone holds), so a device that saw a valid end can pass it on to one that was away.
  * `hello.since` is when the sender's epoch was minted; when two peers meet with
  * different epochs, the older one (ties: smaller id) wins and the other converges.
  * `hello.ended` lists epochs the sender saw ended, so stale devices can't revive them.
@@ -20,11 +23,33 @@ export interface Receipt {
 }
 
 export type CtlMessage =
-  | { t: 'hello'; epoch: string | null; since: number; items: ItemMeta[]; deleted: string[]; have: string[]; ended: string[]; receipts: Receipt[] }
+  | {
+      t: 'hello'
+      epoch: string | null
+      since: number
+      items: ItemMeta[]
+      deleted: string[]
+      have: string[]
+      ended: string[]
+      receipts: Receipt[]
+      /** the host's userId as the sender knows it (null: none known, an older build) */
+      host: string | null
+      /** host generation: 1 for the device that started the session, +1 per handover */
+      hostAt: number
+      /** SHA-256 (hex) of the host's end secret; null until the host announced one */
+      endHash: string | null
+    }
   | { t: 'add'; item: ItemMeta }
   | { t: 'del'; id: string }
   | { t: 'have'; keys: string[] }
-  | { t: 'end'; epoch: string }
+  /** `proof`: the host's end secret, so any device can relay a valid end */
+  | { t: 'end'; epoch: string; proof?: string }
+  /** host only: the host role passes to `userId` (generation `at`); `endHash` of its end secret, when known */
+  | { t: 'host'; userId: string; at: number; endHash: string | null }
+  /** host only, to every device but a removed one: the session moves to these new codes */
+  | { t: 'rekey'; room: string; key: string }
+  /** host only, to the removed device: wipe this session and leave */
+  | { t: 'kick' }
   /** this device copied / saved an item; the device is the Trystero-authenticated sender */
   | { t: 'receipt'; itemId: string; action: ReceiptAction; at: number; name: string }
   /**
@@ -84,7 +109,11 @@ export function parseCtl(v: unknown): CtlMessage | null {
       const items = (m.items as unknown[]).filter(isValidItemMeta)
       // older builds send no receipts
       const receipts = Array.isArray(m.receipts) && m.receipts.length <= 20_000 ? (m.receipts as unknown[]).filter(isReceipt) : []
-      return { t: 'hello', epoch: m.epoch as string | null, since, items, deleted: m.deleted, have: m.have, ended, receipts }
+      // older builds send no host fields
+      const host = shortStr(m.host, 256) ? m.host : null
+      const hostAt = host && Number.isSafeInteger(m.hostAt) && (m.hostAt as number) > 0 ? (m.hostAt as number) : 0
+      const endHash = typeof m.endHash === 'string' && /^[0-9a-f]{64}$/.test(m.endHash) ? m.endHash : null
+      return { t: 'hello', epoch: m.epoch as string | null, since, items, deleted: m.deleted, have: m.have, ended, receipts, host, hostAt, endHash }
     }
     case 'add':
       return isValidItemMeta(m.item) ? { t: 'add', item: m.item } : null
@@ -93,7 +122,16 @@ export function parseCtl(v: unknown): CtlMessage | null {
     case 'have':
       return strArr(m.keys, 200_000) ? { t: 'have', keys: m.keys } : null
     case 'end':
-      return typeof m.epoch === 'string' && m.epoch.length <= 64 ? { t: 'end', epoch: m.epoch } : null
+      if (!(typeof m.epoch === 'string' && m.epoch.length <= 64)) return null
+      return shortStr(m.proof, 128) ? { t: 'end', epoch: m.epoch, proof: m.proof } : { t: 'end', epoch: m.epoch }
+    case 'host':
+      return shortStr(m.userId, 256) && Number.isSafeInteger(m.at) && (m.at as number) > 0
+        ? { t: 'host', userId: m.userId, at: m.at as number, endHash: typeof m.endHash === 'string' && /^[0-9a-f]{64}$/.test(m.endHash) ? m.endHash : null }
+        : null
+    case 'rekey':
+      return shortStr(m.room, 64) && shortStr(m.key, 64) ? { t: 'rekey', room: m.room, key: m.key } : null
+    case 'kick':
+      return { t: 'kick' }
     case 'receipt':
       return shortStr(m.itemId, 64) && isAction(m.action) && isTime(m.at) && shortStr(m.name, 48)
         ? { t: 'receipt', itemId: m.itemId, action: m.action, at: m.at, name: m.name }

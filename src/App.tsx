@@ -148,6 +148,24 @@ export default function App() {
   useEffect(() => {
     const offs = sessions.map((c) =>
       c.onEvent((e) => {
+        if (e.type === 'rekeyed') {
+          // the host removed a device: this session now lives under new codes (same feed)
+          const move = <T,>(m: Record<string, T>): Record<string, T> => {
+            if (!(e.from in m)) return m
+            const { [e.from]: v, ...rest } = m
+            return { ...rest, [e.to]: v as T }
+          }
+          if (activeRef.current === e.from) {
+            activeRef.current = e.to
+            setActive(e.to)
+          }
+          setLabels(move)
+          setUnread(move)
+          list.current = [...list.current]
+          setSessions(list.current)
+          if (c.room !== activeRef.current) toast(`Session ${labels[e.from] ?? e.from} moved to new codes`, { description: e.removed ? `${e.removed} was removed.` : undefined })
+          return
+        }
         if (c.room === activeRef.current) return
         if (e.type === 'item-received') setUnread((u) => ({ ...u, [c.room]: (u[c.room] ?? 0) + 1 }))
         else if (e.type === 'ended') {
@@ -217,7 +235,7 @@ export default function App() {
     return (
       <SessionsContext.Provider value={switcher}>
         <Suspense fallback={<Restoring room={current.room} />}>
-          <SessionView key={current.room} controller={current} onExit={() => remove(current.room)} shared={shared} onSharedSent={shareDone} />
+          <SessionView key={current.uid} controller={current} onExit={() => remove(current.room)} shared={shared} onSharedSent={shareDone} />
         </Suspense>
         <Suspense fallback={null}>{adding && <AddSessionSheet onClose={() => setAdding(false)} />}</Suspense>
       </SessionsContext.Provider>

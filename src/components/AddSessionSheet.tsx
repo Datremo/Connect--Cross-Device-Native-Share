@@ -20,7 +20,8 @@ import { useSessions } from './sessions'
 
 const QrScanner = lazy(() => import('./QrScanner'))
 
-const coarse = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches
+/** Scan is offered wherever a camera can be asked for (phones, and laptops with a webcam), as in the lobby. */
+const canScan = typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia
 
 /**
  * "+ Session": start or join another session without leaving the current one. The same
@@ -171,7 +172,7 @@ export default function AddSessionSheet({ onClose }: { onClose: () => void }) {
             </div>
           ) : (
             <div className="flex flex-col gap-3">
-              {coarse && !scanning && (
+              {canScan && !scanning && (
                 <Button type="button" variant="outline" onClick={() => setScanning(true)} className="h-11 rounded-full">
                   <ScanLine aria-hidden /> Scan QR code
                 </Button>

@@ -190,6 +190,15 @@ export function saveTabSession(s: Credentials): void {
   storeTabSessions(t)
 }
 
+/** The session moved to new codes: same place in the list, same local label, still on screen if it was. */
+export function renameTabSession(from: string, to: Credentials): void {
+  const t = loadTabSessions()
+  const i = t.list.findIndex((c) => c.room === from)
+  if (i < 0) return saveTabSession(to)
+  t.list[i] = { ...t.list[i], room: to.room, key: to.key }
+  storeTabSessions({ list: t.list.filter((c, j) => j === i || c.room !== to.room), active: t.active === from ? to.room : t.active })
+}
+
 /** The session on screen (restored first after a refresh). */
 export function setActiveTabSession(room: string): void {
   const t = loadTabSessions()

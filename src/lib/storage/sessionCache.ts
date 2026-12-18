@@ -1,4 +1,6 @@
 import type { Receipt } from '../p2p/protocol'
+import { stopAllEndBeacons } from '../p2p/endBeacon'
+import { forgetRoomKeys } from '../p2p/secure'
 import { CACHE_TTL_MS, ENDED_TTL_MS } from '../config'
 import { forgetDevice } from '../p2p/resume'
 import type { ItemMeta } from '../transfers/items'
@@ -18,6 +20,12 @@ import { DB_NAME, closeDB, deleteByIndex, getDB } from './db'
 /** What survives a refresh (all of it encrypted at rest). */
 export interface CachedState {
   epoch: string | null
+  /** the host's userId, its generation, and the hash of its end secret */
+  host?: string | null
+  hostAt?: number
+  endHash?: string | null
+  /** the end secret itself: only on the host (encrypted at rest like the rest) */
+  endKey?: string | null
   /** when this epoch was minted; the older epoch wins when peers converge */
   createdAt: number
   deleted: string[]
@@ -170,6 +178,26 @@ export class SessionCache {
     }
   }
 
+  /**
+   * The session moved to new codes (a device was removed): copies every item and stored
+   * chunk into a fresh cache under the new tag and passcode, then deletes this one. While
+   * it runs, `readOld` still serves chunks not yet copied.
+   */
+  async moveTo(next: SessionCache, items: { meta: ItemMeta; files: { key: string; stored: Iterable<number> }[] }[]): Promise<void> {
+    await this.writeTail.catch(() => undefined)
+    await Promise.allSettled([...this.inflight])
+    for (const it of items) {
+      await next.putItem(it.meta)
+      for (const f of it.files) {
+        for (const i of f.stored) {
+          const plain = await this.getChunk(f.key, i)
+          if (plain) await next.putChunk(f.key, i, plain)
+        }
+      }
+    }
+    await this.wipe()
+  }
+
   /** Forget everything for this session on this device. */
   async wipe(): Promise<void> {
     this.disabled = true
@@ -189,19 +217,26 @@ export class SessionCache {
 
   /* ---------- ended-epoch memory (ids only, no content) ---------- */
 
-  static async recordEnded(tag: string, epoch: string): Promise<void> {
+  /**
+   * `proof`: the host's end secret, revealed by the end itself (random, no content). Kept so
+   * this device can show a returning device that the end really came from the host.
+   */
+  static async recordEnded(tag: string, epoch: string, proof?: string): Promise<void> {
     const db = await getDB()
     const now = Date.now()
     const row = (await db.get('ended', tag)) ?? { tag, epochs: [] }
-    row.epochs = [...row.epochs.filter((e) => now - e.at < ENDED_TTL_MS && e.epoch !== epoch), { epoch, at: now }]
+    const prev = row.epochs.find((e) => e.epoch === epoch)?.proof
+    const keep = proof ?? prev
+    row.epochs = [...row.epochs.filter((e) => now - e.at < ENDED_TTL_MS && e.epoch !== epoch), { epoch, at: now, ...(keep ? { proof: keep } : {}) }]
     await db.put('ended', row)
   }
 
-  static async endedEpochs(tag: string): Promise<Set<string>> {
+  /** Ended epoch ids for this session → the end proof, when this device holds one. */
+  static async endedEpochs(tag: string): Promise<Map<string, string | null>> {
     const db = await getDB()
     const row = await db.get('ended', tag)
     const now = Date.now()
-    return new Set((row?.epochs ?? []).filter((e) => now - e.at < ENDED_TTL_MS).map((e) => e.epoch))
+    return new Map((row?.epochs ?? []).filter((e) => now - e.at < ENDED_TTL_MS).map((e) => [e.epoch, e.proof ?? null]))
   }
 
   /** On app start: drop caches abandoned for > TTL and expired ended-markers. */
@@ -232,6 +267,9 @@ export class SessionCache {
 
 /** Nuclear option used by "wipe this device": every session cache + chunk store. */
 export async function wipeAllLocalData(): Promise<void> {
+  // nothing of an ended session keeps running either (not even its end listener)
+  stopAllEndBeacons()
+  forgetRoomKeys()
   await forgetDevice()
   await wipeAllChunkStorage()
   await closeDB()

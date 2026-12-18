@@ -1,54 +1,33 @@
-import { joinRoom, type Room, type JsonValue } from 'trystero'
-import { APP_ID, RELAY_REDUNDANCY, iceConfig } from '../config'
+import type { JsonValue } from 'trystero'
+import type { BulkHub } from './bulk'
+import { HybridRoom, edgeEnabled } from './hybridTransport'
 import type { ChunkRequest, CtlMessage, DeviceProfile, DigestRequest } from './protocol'
 
-export type PathKind = 'lan' | 'p2p' | 'relayed' | 'unknown'
+/** `edge`: reachable only through the encrypted edge tunnel right now. */
+export type PathKind = 'lan' | 'p2p' | 'relayed' | 'edge' | 'unknown'
 
 export interface RoomHandles {
-  room: Room
-  ctl: ReturnType<typeof makeCtl>
-  chunk: ReturnType<typeof makeChunk>
-  digest: ReturnType<typeof makeDigest>
-  profile: ReturnType<typeof makeProfile>
+  room: HybridRoom
+  ctl: HybridRoom['ctl']
+  chunk: HybridRoom['chunk']
+  digest: HybridRoom['digest']
+  profile: HybridRoom['profile']
 }
-
-const makeCtl = (room: Room) => room.makeAction<JsonValue>('ctl')
-const makeChunk = (room: Room) => room.makeAction<JsonValue, ArrayBuffer>('chunk', { kind: 'request' })
-/** Integrity check for streamed files: a holder answers with the file's SHA-256 chunk-digest root. */
-const makeDigest = (room: Room) => room.makeAction<JsonValue, ArrayBuffer>('digest', { kind: 'request' })
-
-const makeProfile = (room: Room) => room.makeUserState<JsonValue>('profile', null, { maxBytes: 1024 })
 
 /**
- * Joins the Trystero room. `rtc` is the session's tracked RTCPeerConnection class
- * (IceWatch.Rtc), so the session sees every handshake Trystero starts.
+ * Opens the session's room: direct WebRTC through Trystero plus, in Smart mode with a
+ * relay configured, the encrypted edge tunnel (hybridTransport.ts). `rtc` is the
+ * session's tracked RTCPeerConnection class (IceWatch), so the session sees every
+ * handshake; `bulk` receives each device's file lane on whichever path carries it.
  */
-export function openRoom(room: string, passcode: string, rtc?: typeof RTCPeerConnection): RoomHandles {
-  const r = joinRoom(
-    {
-      appId: APP_ID,
-      password: passcode,
-      ...iceConfig(),
-      // candidates go out as they are found, never after waiting for gathering to finish
-      // (Trystero's default; stated so a future default change can't add a 15 s gather wait)
-      trickleIce: true,
-      rtcPolyfill: rtc,
-      relayConfig: { redundancy: RELAY_REDUNDANCY },
-      // Per-profile persistent identity: survives refresh, so a device keeps its userId.
-      identity: 'local',
-    },
-    room,
-  )
-  return { room: r, ctl: makeCtl(r), chunk: makeChunk(r), digest: makeDigest(r), profile: makeProfile(r) }
+export function openRoom(room: string, passcode: string, rtc?: typeof RTCPeerConnection, bulk?: BulkHub | null): RoomHandles {
+  const r = new HybridRoom({ room, passcode, rtc, bulk, identity: 'local', edge: edgeEnabled() })
+  return { room: r, ctl: r.ctl, chunk: r.chunk, digest: r.digest, profile: r.profile }
 }
 
-/** Closes a peer's connection so Trystero treats it as stale and accepts a fresh handshake at once. */
-export function closePeer(room: Room, peerId: string): void {
-  try {
-    room.getPeers()[peerId]?.connection?.close()
-  } catch {
-    /* already closed */
-  }
+/** Closes a device's connections so it can come back with a fresh handshake at once. */
+export function closePeer(room: HybridRoom, peerId: string): void {
+  room.dropPeer(peerId)
 }
 
 export const asCtl = (m: CtlMessage): JsonValue => m as unknown as JsonValue

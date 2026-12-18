@@ -105,6 +105,21 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
           case 'error':
             toast.error(e.message)
             break
+          case 'rekeyed': {
+            const msg =
+              e.by === 'you'
+                ? `${e.removed ?? 'The device'} was removed`
+                : `${e.by} removed a device`
+            toast.success(msg, { description: `Everyone else moved to new codes: ${e.to}. The feed is kept.` })
+            say(`${msg}. The session now uses new codes.`)
+            break
+          }
+          case 'host-changed': {
+            const msg = e.self ? 'You are now the host of this session' : `${e.label} is now the host`
+            toast(msg)
+            say(msg)
+            break
+          }
           case 'ended':
             break
         }
@@ -204,7 +219,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
   }, [])
 
   // Leave (rejoin any time) goes straight back to the lobby; the wipes show what happened
-  if (s.status === 'ended') return s.endedBy === 'paused' ? <ExitNow onExit={onExit} /> : <EndedScreen by={s.endedBy} onExit={onExit} />
+  if (s.status === 'ended') return s.endedBy === 'paused' ? <ExitNow onExit={onExit} /> : <EndedScreen by={s.endedBy} removed={s.removed} onExit={onExit} />
 
   return (
     <SessionUiContext.Provider value={ui}>
@@ -217,7 +232,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
         <div ref={live} className="sr-only" aria-live="polite" />
         <TopBar />
 
-        <main className="relative mx-auto w-full max-w-[1240px] px-3 pt-4 pb-[calc(env(safe-area-inset-bottom)+2rem)] sm:px-4 md:px-6 md:pt-8 md:pb-16 lg:px-8">
+        <main className="relative w-full px-3 pt-4 pb-[calc(env(safe-area-inset-bottom)+2rem)] sm:px-4 md:px-6 md:pt-8 md:pb-16 lg:px-10 2xl:px-14">
           <AnimatePresence initial={false}>
             {s.issue && (
               <motion.div
@@ -291,7 +306,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
   )
 }
 
-function EndedScreen({ by, onExit }: { by: string | null; onExit: () => void }) {
+function EndedScreen({ by, removed, onExit }: { by: string | null; removed: boolean; onExit: () => void }) {
   const left = by === 'left'
   // other sessions of this tab keep running: the button goes back to them
   const others = (useSessions()?.list.length ?? 1) > 1
@@ -311,10 +326,12 @@ function EndedScreen({ by, onExit }: { by: string | null; onExit: () => void }) 
           <ShieldCheck size={26} aria-hidden />
         </span>
         <h1 className="text-[24px] leading-tight font-bold tracking-[-0.03em] text-balance">
-          {left ? 'Session ended on this device' : 'Session ended and wiped'}
+          {removed ? 'You were removed from this session' : left ? 'Session ended on this device' : 'Session ended and wiped'}
         </h1>
         <p className="mt-2 text-[15px] text-ink-2">
-          {left
+          {removed
+            ? `${by ?? 'The host'} removed this device. Its copy is wiped, and the session now uses codes this device doesn’t have.`
+            : left
             ? 'Its copy is wiped. The session continues on your other devices.'
             : by === 'you'
               ? 'You ended it on every connected device.'

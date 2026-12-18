@@ -55,7 +55,10 @@ export function iceConfig(): { rtcConfig: RTCConfiguration; turnConfig?: TurnSer
   const out: { rtcConfig: RTCConfiguration; turnConfig?: TurnServerConfig[] } = {
     rtcConfig: { iceServers: (stun.length ? stun : PUBLIC_STUN).map((urls) => ({ urls })), iceCandidatePoolSize: 4 },
   }
-  if (turn.length) {
+  const custom = customTurn()
+  if (custom) {
+    out.turnConfig = [{ urls: custom.urls, username: custom.username || undefined, credential: custom.credential || undefined }]
+  } else if (turn.length) {
     out.turnConfig = [
       {
         urls: turn,
@@ -74,4 +77,39 @@ export function iceConfig(): { rtcConfig: RTCConfiguration; turnConfig?: TurnSer
  */
 export const RELAY_REDUNDANCY = 6
 
-export const hasTurn = (): boolean => list(import.meta.env.VITE_TURN_URL as string | undefined).length > 0
+export const hasTurn = (): boolean => !!customTurn() || list(import.meta.env.VITE_TURN_URL as string | undefined).length > 0
+
+/**
+ * Optional TURN server the user typed in Advanced network settings (their own account
+ * with a TURN provider). Kept in this browser's localStorage only, never in a link, and
+ * used for sessions opened afterwards.
+ */
+export interface CustomTurn {
+  urls: string[]
+  username?: string
+  credential?: string
+}
+
+const TURN_KEY = 'cb.turn'
+
+export function customTurn(): CustomTurn | null {
+  try {
+    const raw = localStorage.getItem(TURN_KEY)
+    if (!raw) return null
+    const v = JSON.parse(raw) as Partial<CustomTurn>
+    const urls = Array.isArray(v.urls) ? v.urls.filter((u): u is string => typeof u === 'string' && /^turns?:/i.test(u)) : []
+    if (!urls.length) return null
+    return { urls, username: typeof v.username === 'string' ? v.username : undefined, credential: typeof v.credential === 'string' ? v.credential : undefined }
+  } catch {
+    return null
+  }
+}
+
+export function setCustomTurn(t: CustomTurn | null): void {
+  try {
+    if (!t || !t.urls.length) localStorage.removeItem(TURN_KEY)
+    else localStorage.setItem(TURN_KEY, JSON.stringify(t))
+  } catch {
+    /* private mode */
+  }
+}

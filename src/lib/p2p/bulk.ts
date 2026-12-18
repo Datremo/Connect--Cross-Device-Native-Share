@@ -30,7 +30,7 @@ import { chunkDigest } from '../transfers/integrity'
  */
 
 export const BULK_CHANNEL_ID = 777
-const BULK_LABEL = 'connect-bulk'
+export const BULK_LABEL = 'connect-bulk'
 const PROTOCOL = 1
 const HEADER = 12
 const KIND_DATA = 1
@@ -64,6 +64,58 @@ const STALL_MS = 30_000
 const CREDIT_WAIT_MS = 90_000
 const HELLO_EVERY_MS = 800
 const HELLO_TRIES = 25
+
+/**
+ * What a fast lane runs on: a real RTCDataChannel's shape. Connect hands BulkHub a sealed
+ * lane (every frame AES-256-GCM encrypted end to end) over either a direct data channel or
+ * the edge relay socket; BulkHub itself never knows which.
+ */
+export interface LaneChannel {
+  readonly readyState: RTCDataChannelState
+  readonly bufferedAmount: number
+  bufferedAmountLowThreshold: number
+  onopen: (() => void) | null
+  onmessage: ((e: { data: unknown }) => void) | null
+  onbufferedamountlow: (() => void) | null
+  onclose: (() => void) | null
+  onerror: (() => void) | null
+  send(data: Uint8Array<ArrayBuffer>): void
+  close(): void
+}
+
+/** Flow control for one kind of path. */
+export interface LaneSpec {
+  kind: 'direct' | 'edge'
+  /** largest message the lane accepts (after its own framing) */
+  maxMessage: number
+  highWater: number
+  lowWater: number
+  /** bytes the sender may run ahead of the receiver's disk writer */
+  window: number
+  /** the receiver re-grants credit after this many consumed bytes */
+  creditStep: number
+}
+
+export const DIRECT_LANE: Omit<LaneSpec, 'maxMessage'> = {
+  kind: 'direct',
+  highWater: HIGH_WATER_MARK,
+  lowWater: LOW_WATER_MARK,
+  window: RECEIVE_WINDOW,
+  creditStep: CREDIT_STEP,
+}
+
+/**
+ * Over the edge relay: 4 MiB in flight (16 frames of 256 KiB) and a credit every 1 MiB
+ * (4 frames), so the relay's memory stays small while a 4G/5G link stays full; the send
+ * queue pauses at 2 MiB so control messages never wait behind more than ~2 MiB of file.
+ */
+export const EDGE_LANE: Omit<LaneSpec, 'maxMessage'> = {
+  kind: 'edge',
+  highWater: 2 * 1024 * 1024,
+  lowWater: 512 * 1024,
+  window: 4 * 1024 * 1024,
+  creditStep: 1024 * 1024,
+}
 
 type Ctl =
   | { op: 'hi'; v: number }
@@ -130,12 +182,12 @@ class Link {
 
   constructor(
     readonly peerId: string,
-    readonly pc: RTCPeerConnection,
-    readonly dc: RTCDataChannel,
+    readonly dc: LaneChannel,
+    readonly spec: LaneSpec,
   ) {
-    // largest power-of-two frame that fits the peer's SCTP message limit, capped at 128 KiB
-    const max = pc.sctp?.maxMessageSize || 65_536
-    this.frame = [131_072, 65_536, 32_768, 16_384].find((c) => c + HEADER <= max) ?? 16_384
+    // largest power-of-two frame that fits the lane's message limit (256 KiB on the relay,
+    // 128 KiB on a direct channel whose SCTP limit is 256 KiB)
+    this.frame = [262_144, 131_072, 65_536, 32_768, 16_384].find((c) => c + HEADER <= spec.maxMessage) ?? 16_384
   }
 
   get open(): boolean {
@@ -184,30 +236,33 @@ export class BulkHub {
 
   constructor(private readonly serve: (peerId: string, key: string) => BulkSource | null) {}
 
-  /** Ensures a fast-lane channel on this peer's connection (idempotent; replaces a dead one). */
-  attach(peerId: string, pc: RTCPeerConnection | null): void {
+  /**
+   * Runs this peer's fast lane on `dc` (idempotent; replaces the previous lane, whose
+   * transfers fail with BulkError so the caller resumes them on the new one). `null` only
+   * drops the current lane.
+   */
+  attach(peerId: string, dc: LaneChannel | null, spec?: LaneSpec): void {
     if (this.closed) return
     const cur = this.links.get(peerId)
-    if (cur && cur.pc === pc && (cur.dc.readyState === 'open' || cur.dc.readyState === 'connecting')) return
+    if (cur && cur.dc === dc && (dc.readyState === 'open' || dc.readyState === 'connecting')) return
     if (cur) this.drop(peerId)
-    if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed') return
-    let dc: RTCDataChannel
-    try {
-      dc = pc.createDataChannel(BULK_LABEL, { negotiated: true, id: BULK_CHANNEL_ID, ordered: true })
-    } catch {
-      return // id still held by a closing channel, or no SCTP transport: stay on the compatible path
-    }
-    dc.binaryType = 'arraybuffer'
-    dc.bufferedAmountLowThreshold = LOW_WATER_MARK
-    const link = new Link(peerId, pc, dc)
+    if (!dc || !spec || dc.readyState === 'closed' || dc.readyState === 'closing') return
+    dc.bufferedAmountLowThreshold = spec.lowWater
+    const link = new Link(peerId, dc, spec)
     this.links.set(peerId, link)
     dc.onopen = () => this.startHello(link)
-    dc.onmessage = (e: MessageEvent) => this.onFrame(link, e.data)
+    dc.onmessage = (e) => this.onFrame(link, e.data)
     dc.onbufferedamountlow = () => link.wake()
     dc.onclose = dc.onerror = () => {
       if (this.links.get(peerId) === link) this.drop(peerId)
     }
     if (dc.readyState === 'open') this.startHello(link)
+  }
+
+  /** Which path the confirmed lane to this peer runs on. */
+  laneKind(peerId: string): LaneSpec['kind'] | null {
+    const l = this.links.get(peerId)
+    return l && l.ready && l.open ? l.spec.kind : null
   }
 
   /** The fast lane to this peer is confirmed on both ends. */
@@ -310,7 +365,7 @@ export class BulkHub {
         // nothing left to move: still ask for the root
         st.next = o.chunks
       }
-      this.sendCtl(link, { op: 'open', tid, key: o.key, start: o.start, window: RECEIVE_WINDOW })
+      this.sendCtl(link, { op: 'open', tid, key: o.key, start: o.start, window: link.spec.window })
     })
   }
 
@@ -356,9 +411,9 @@ export class BulkHub {
       st.consumedChunks++
       st.consumedBytes += buf.byteLength
       st.last = Date.now()
-      if (st.consumedBytes - st.creditedAt >= CREDIT_STEP) {
+      if (st.consumedBytes - st.creditedAt >= link.spec.creditStep) {
         st.creditedAt = st.consumedBytes
-        this.sendCtl(link, { op: 'credit', tid, limit: st.consumedBytes + RECEIVE_WINDOW })
+        this.sendCtl(link, { op: 'credit', tid, limit: st.consumedBytes + link.spec.window })
       }
       this.maybeFinish(st)
     })
@@ -454,7 +509,7 @@ export class BulkHub {
     for (;;) {
       if (st.cancelled || !link.open) throw new BulkError('cancelled')
       const credit = st.sent < st.limit
-      if (credit && link.dc.bufferedAmount < HIGH_WATER_MARK) return
+      if (credit && link.dc.bufferedAmount < link.spec.highWater) return
       if (!credit && Date.now() - since > CREDIT_WAIT_MS) throw new BulkError('receiver stopped reading')
       await new Promise<void>((resolve) => {
         const done = () => {

@@ -28,7 +28,7 @@ export interface ChunkRow {
 export interface EndedRow {
   tag: string
   /** Random epoch ids (no content) that were ended, with timestamps. */
-  epochs: { epoch: string; at: number }[]
+  epochs: { epoch: string; at: number; proof?: string }[]
 }
 
 interface BridgeDB extends DBSchema {

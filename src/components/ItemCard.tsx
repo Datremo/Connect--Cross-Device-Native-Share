@@ -487,7 +487,15 @@ function TransferStatus({ item, onFetch, compact = false }: { item: ItemView; on
   )
 }
 
-const PATH_LABEL: Record<StreamView['path'], string> = { lan: 'Direct (LAN)', p2p: 'Direct (P2P)', relayed: 'Relayed', unknown: '' }
+const PATH_LABEL: Record<StreamView['path'], string> = {
+  lan: 'Direct P2P · LAN',
+  p2p: 'Direct P2P',
+  relayed: 'Relayed (TURN)',
+  edge: 'Encrypted Edge · Port 443',
+  unknown: '',
+}
+/** 12.4 MB/s · 99 Mbps */
+const speed = (bps: number) => `${formatBytes(bps)}/s · ${Math.round((bps * 8) / 1_000_000)} Mbps`
 
 /** Live progress of a large file being written to disk: %, speed, connection path, ETA, cancel. */
 function StreamStatus({ item, idx, file }: { item: ItemView; idx: number; file: FileView }) {
@@ -524,7 +532,7 @@ function StreamStatus({ item, idx, file }: { item: ItemView; idx: number; file: 
         : file.stalled
           ? `Waiting for ${item.fromLabel} to come back…`
           : st.bytesPerSec > 0
-            ? `${formatBytes(st.bytesPerSec)}/s${PATH_LABEL[st.path] ? ` · ${PATH_LABEL[st.path]}` : ''}${st.etaSec !== null ? ` · ${formatEta(st.etaSec)}` : ''}`
+            ? `${speed(st.bytesPerSec)}${PATH_LABEL[st.path] ? ` · ${PATH_LABEL[st.path]}` : ''}${st.etaSec !== null ? ` · ${formatEta(st.etaSec)}` : ''}`
             : 'Streaming to disk…'
   return (
     <div className="flex flex-col gap-1.5" role="status">

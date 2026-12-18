@@ -1,4 +1,5 @@
 import { getRelaySockets, setRelayConnectivity } from 'trystero'
+import { iceConfig } from '../config'
 
 /*
  * Connection watchers that Trystero 0.27 does not provide itself:
@@ -332,4 +333,42 @@ export async function candidateTypes(pc: RTCPeerConnection): Promise<{ local: st
     /* closed */
   }
   return { local: [...local], remote: [...remote] }
+}
+
+/**
+ * Asks the public STUN servers for this network's public address (a throwaway
+ * RTCPeerConnection, no peer, nothing sent beyond STUN binding requests). A server-
+ * reflexive candidate means direct P2P across networks can work from here.
+ */
+export async function stunCheck(timeoutMs: number): Promise<{ result: 'ok' | 'none' | 'error'; ms: number | null }> {
+  const started = performance.now()
+  let pc: RTCPeerConnection
+  try {
+    pc = new RTCPeerConnection({ iceServers: iceConfig().rtcConfig.iceServers })
+  } catch {
+    return { result: 'error', ms: null }
+  }
+  try {
+    return await new Promise((resolve) => {
+      const t = setTimeout(() => resolve({ result: 'none', ms: null }), timeoutMs)
+      pc.onicecandidate = (e) => {
+        if (e.candidate?.type === 'srflx' || / typ srflx /.test(e.candidate?.candidate ?? '')) {
+          clearTimeout(t)
+          resolve({ result: 'ok', ms: Math.round(performance.now() - started) })
+        } else if (!e.candidate) {
+          clearTimeout(t)
+          resolve({ result: 'none', ms: null })
+        }
+      }
+      pc.createDataChannel('stun-check')
+      pc.createOffer()
+        .then((o) => pc.setLocalDescription(o))
+        .catch(() => {
+          clearTimeout(t)
+          resolve({ result: 'error', ms: null })
+        })
+    })
+  } finally {
+    pc.close()
+  }
 }

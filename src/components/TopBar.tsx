@@ -1,8 +1,8 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { Check, ChevronDown, CloudDownload, LogOut, MoreHorizontal, MoreVertical, Pencil, Plus, Power, QrCode, Radio, Trash2, Users, X, type LucideIcon } from 'lucide-react'
+import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { Activity, Check, ChevronDown, CloudDownload, Crown, LogOut, MoreHorizontal, MoreVertical, Pencil, Plus, Power, QrCode, Radio, RotateCw, Trash2, Users, UserX, X, type LucideIcon } from 'lucide-react'
 import { buildJoinLink } from '../lib/p2p/credentials'
 import { useController, useSession } from '../lib/session/store'
-import type { ConnDiag, ConnStatus, DeviceView, PeerView } from '../lib/session/controller'
+import type { ConnDiag, ConnStatus, DeviceView, PathTest, PeerView } from '../lib/session/controller'
 import { Button } from './ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { Separator } from './ui/separator'
@@ -10,7 +10,9 @@ import { ConsequenceList, DeviceIcon, Hint, Sheet, cn, useIsMobile } from './kit
 import { softBtn } from './look'
 import { useSessionUi } from './sessionUi'
 import { SafetyCode } from './SafetyCode'
+import { NetworkSettingsButton } from './NetworkSettings'
 import { useSessions, type SessionTab } from './sessions'
+import { toast } from 'sonner'
 
 /* ------------------------------------------------------------------ status */
 
@@ -58,6 +60,8 @@ export function pathLabel(p: PeerView): { text: string; tone: string } {
       return { text: 'Direct', tone: 'text-live-ink' }
     case 'relayed':
       return { text: 'Relayed via TURN', tone: 'text-caution' }
+    case 'edge':
+      return { text: 'Encrypted Edge · Port 443', tone: 'text-brand' }
     default:
       return { text: 'Connecting…', tone: 'text-ink-2' }
   }
@@ -68,19 +72,56 @@ export function pathLabel(p: PeerView): { text: string; tone: string } {
 /** `endme`: End for me (wipe this device only); `end`: End & wipe all. Leave needs no confirmation. */
 type Confirm = 'end' | 'endme' | null
 
+/** Host actions on another device, confirmed in a sheet owned by the bar (so a closing popover can't take it along). */
+type HostAsk = { kind: 'remove' | 'host'; d: DeviceView }
+
+interface BarActions {
+  /** Leave (rejoin any time); the host first picks who takes over */
+  leave: () => void
+  ask: (a: HostAsk) => void
+}
+
+const BarActionsContext = createContext<BarActions | null>(null)
+
 /** Leave (rejoin any time): disconnects this tab and keeps its encrypted copy. */
 function useLeave(): () => void {
-  const c = useController()
-  return () => void c.leave()
+  return useContext(BarActionsContext)!.leave
+}
+
+/** Only the host may end for everyone; a session from an older build has no host, so anyone may. */
+function canEndAll(s: { host: string | null; isHost: boolean }): boolean {
+  return !s.host || s.isHost
 }
 
 export function TopBar() {
   const s = useSession()
+  const c = useController()
   const mobile = useIsMobile()
-  const [confirm, setConfirm] = useState<Confirm>(null)
+  const [confirm, setConfirmState] = useState<Confirm>(null)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [handover, setHandover] = useState<'leave' | 'endme' | null>(null)
+  const [ask, setAsk] = useState<HostAsk | null>(null)
+  // the host leaving while others are connected hands the role on first
+  const others = s.devices.filter((d) => !d.self && d.peers.length > 0)
+  const needHandover = s.isHost && others.length > 0
+  const setConfirm = (k: Confirm) => {
+    if (k === 'endme' && needHandover) setHandover('endme')
+    else setConfirmState(k)
+  }
+  const actions: BarActions = {
+    leave: () => {
+      setMenuOpen(false)
+      if (needHandover) setHandover('leave')
+      else void c.leave()
+    },
+    ask: (a) => {
+      setMenuOpen(false)
+      setAsk(a)
+    },
+  }
 
   return (
+    <BarActionsContext.Provider value={actions}>
     <header
       className={cn(
         'z-30 pt-[env(safe-area-inset-top)]',
@@ -104,8 +145,11 @@ export function TopBar() {
           }}
         />
       )}
-      <ConfirmEnd kind={confirm} onClose={() => setConfirm(null)} hasPeers={s.devices.some((d) => !d.self)} />
+      <ConfirmEnd kind={confirm} onClose={() => setConfirmState(null)} hasPeers={s.devices.some((d) => !d.self)} />
+      <HandoverSheet mode={handover} devices={others} onClose={() => setHandover(null)} />
+      <HostAskSheet ask={ask} onClose={() => setAsk(null)} />
     </header>
+    </BarActionsContext.Provider>
   )
 }
 
@@ -193,7 +237,7 @@ function DesktopBar({ onConfirm }: { onConfirm: (c: Confirm) => void }) {
   const st = STATUS[s.status]
 
   return (
-    <div className="mx-auto flex h-[72px] max-w-[1240px] items-center gap-4 px-6 lg:px-8">
+    <div className="flex h-[72px] w-full items-center gap-4 px-6 lg:px-10 2xl:px-14">
       <div className="flex shrink-0 items-center gap-2.5">
         <Logo className="size-9 rounded-[11px]" />
         <span className="text-[21px] font-bold tracking-[-0.035em] text-[#111A35]" translate="no">
@@ -279,6 +323,7 @@ function DesktopBar({ onConfirm }: { onConfirm: (c: Confirm) => void }) {
           </PopoverTrigger>
           <PopoverContent align="end" className="w-80">
             <PreloadToggle />
+            <NetworkSettingsButton />
             <Separator className="my-1" />
             <PersistenceNote />
           </PopoverContent>
@@ -304,7 +349,7 @@ function SessionStrip() {
   const sessions = useSessions()
   if (!sessions || sessions.list.length < 2) return null
   return (
-    <nav aria-label="Open sessions" className="mx-auto w-full max-w-[1240px] px-3 pb-2 sm:px-4 md:px-6 lg:px-8">
+    <nav aria-label="Open sessions" className="w-full px-3 pb-2 sm:px-4 md:px-6 lg:px-10 2xl:px-14">
       <ul className="-mx-1 flex snap-x items-center gap-2 overflow-x-auto px-1 py-1 [scrollbar-width:none]">
         {sessions.list.map((t) => (
           <li key={t.room} className="shrink-0 snap-start">
@@ -434,6 +479,7 @@ function SessionMenuSheet({ open, onOpenChange, onConfirm }: { open: boolean; on
             Connect another device
           </MenuRow>
           <PreloadToggle large />
+          <NetworkSettingsButton large />
           <MenuRow
             icon={LogOut}
             onClick={() => {
@@ -448,9 +494,13 @@ function SessionMenuSheet({ open, onOpenChange, onConfirm }: { open: boolean; on
             End for me <span className="text-ink-2">· wipe this device</span>
           </MenuRow>
         </div>
-        <Button variant="destructive-soft" size="lg" className="w-full" onClick={() => onConfirm('end')}>
-          <Power aria-hidden /> End & wipe all devices
-        </Button>
+        {canEndAll(s) ? (
+          <Button variant="destructive-soft" size="lg" className="w-full" onClick={() => onConfirm('end')}>
+            <Power aria-hidden /> End & wipe all devices
+          </Button>
+        ) : (
+          <HostOnlyNote />
+        )}
         <PersistenceNote />
       </div>
     </Sheet>
@@ -459,6 +509,7 @@ function SessionMenuSheet({ open, onOpenChange, onConfirm }: { open: boolean; on
 
 /** The two permanent exits, each with what it does in one line. */
 function EndChoices({ onPick }: { onPick: (c: Exclude<Confirm, null>) => void }) {
+  const s = useSession()
   const row = 'flex w-full items-start gap-3 rounded-[12px] px-3 py-2.5 text-left transition-[background-color] outline-none focus-visible:ring-2 focus-visible:ring-[#2878F0]'
   return (
     <div className="flex flex-col">
@@ -469,14 +520,30 @@ function EndChoices({ onPick }: { onPick: (c: Exclude<Confirm, null>) => void })
           <span className="text-[12.5px] text-ink-2">Wipe this device only. The others keep going.</span>
         </span>
       </button>
-      <button onClick={() => onPick('end')} className={cn(row, 'hover:bg-[#FFEEF0] active:bg-[#FFE2E6]')}>
-        <Power size={17} className="mt-0.5 shrink-0 text-[#D23A4B]" aria-hidden />
-        <span className="flex flex-col gap-0.5">
-          <span className="text-[14px] font-semibold text-[#D23A4B]">End & wipe all</span>
-          <span className="text-[12.5px] text-ink-2">Ends the session and wipes every connected device.</span>
-        </span>
-      </button>
+      {canEndAll(s) ? (
+        <button onClick={() => onPick('end')} className={cn(row, 'hover:bg-[#FFEEF0] active:bg-[#FFE2E6]')}>
+          <Power size={17} className="mt-0.5 shrink-0 text-[#D23A4B]" aria-hidden />
+          <span className="flex flex-col gap-0.5">
+            <span className="text-[14px] font-semibold text-[#D23A4B]">End & wipe all</span>
+            <span className="text-[12.5px] text-ink-2">Ends the session and wipes every connected device.</span>
+          </span>
+        </button>
+      ) : (
+        <HostOnlyNote />
+      )}
     </div>
+  )
+}
+
+/** Shown instead of End & wipe all on a device that isn't the host. */
+function HostOnlyNote() {
+  const s = useSession()
+  const host = s.devices.find((d) => d.host)
+  return (
+    <p className="flex items-start gap-2 rounded-[12px] bg-mist px-3 py-2.5 text-[12.5px] leading-relaxed text-ink-2">
+      <Crown size={15} className="mt-0.5 shrink-0 text-[#B7791F]" aria-hidden />
+      <span>Only the host{host ? `, ${host.label},` : ''} can end the session for everyone or remove a device.</span>
+    </p>
   )
 }
 
@@ -559,19 +626,39 @@ export function DevicesPanel({ devices }: { devices: DeviceView[] }) {
           </Button>
         </div>
       )}
-      <p className="flex items-center gap-1.5 px-3 pt-1.5 pb-0.5 text-[12.5px] text-ink-2">
-        <Radio size={13} aria-hidden /> Content never touches a server unless it shows as relayed.
-      </p>
+      <PathNote devices={devices} />
       <ConnectionDiagnostics />
       <SafetyCode compact className="mx-1 mt-2" />
     </div>
   )
 }
 
+/** One honest sentence about where this session's bytes go right now. */
+function PathNote({ devices }: { devices: DeviceView[] }) {
+  const peers = devices.filter((d) => !d.self).flatMap((d) => d.peers)
+  const edge = peers.filter((p) => p.path === 'edge').length
+  const relayed = peers.some((p) => p.path === 'relayed')
+  const text =
+    edge > 0
+      ? edge === peers.length
+        ? 'Encrypted Edge Tunnel (Port 443) · Zero-log E2EE ciphertext only. Checking for a direct P2P upgrade; the server stores 0 bytes and cannot read content.'
+        : 'Some devices use the Encrypted Edge Tunnel (Port 443): ciphertext only, nothing stored. The others are direct peer-to-peer.'
+      : relayed
+        ? 'Relayed through your TURN server · Double-encrypted E2EE; the server sees ciphertext only.'
+        : peers.length
+          ? 'Direct peer-to-peer · Double-encrypted E2EE · Zero server transit.'
+          : 'Content goes device to device, end-to-end encrypted. Nothing is stored on a server.'
+  return (
+    <p className="flex items-start gap-1.5 px-3 pt-1.5 pb-0.5 text-[12.5px] leading-snug text-ink-2">
+      <Radio size={13} className="mt-0.5 shrink-0" aria-hidden /> {text}
+    </p>
+  )
+}
+
 /* ------------------------------------------------------------------ live connection readout */
 
 const secs = (ms: number) => (ms < 1_000 ? `${Math.round(ms)} ms` : ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`)
-const PATH_TEXT = { lan: 'Direct LAN', p2p: 'Direct P2P (STUN)', relayed: 'Relayed (TURN)', unknown: 'Connected' } as const
+const PATH_TEXT = { lan: 'Direct LAN', p2p: 'Direct P2P (STUN)', relayed: 'Relayed (TURN)', edge: 'Encrypted Edge · Port 443', unknown: 'Connected' } as const
 
 function diagLines(d: ConnDiag): { label: string; text: string; tone: string }[] {
   const ok = 'text-live-ink'
@@ -601,10 +688,24 @@ function diagLines(d: ConnDiag): { label: string; text: string; tone: string }[]
         : d.ice.state === 'new' || d.ice.state === 'connecting'
           ? { text: `ICE checking…${cands}`, tone: plain }
           : { text: 'No connection yet', tone: plain }
+  const e = d.edge
+  const edge = !e.configured
+    ? { text: 'Not set up (direct only)', tone: plain }
+    : !e.on
+      ? { text: 'Off · Strict direct P2P mode', tone: plain }
+      : e.status === 'open'
+        ? {
+            text: `Ready${e.rttMs !== null ? ` · ${e.rttMs} ms` : ''}${d.paths.edge ? ` · carrying ${d.paths.edge} device${d.paths.edge === 1 ? '' : 's'}` : ' · standby, 0 bytes'}`,
+            tone: ok,
+          }
+        : e.status === 'connecting'
+          ? { text: 'Connecting…', tone: plain }
+          : { text: 'Unreachable · direct only for now', tone: warn }
   return [
     { label: 'Signaling', ...signaling },
     { label: 'Discovery', ...discovery },
     { label: 'Path & ICE', ...ice },
+    { label: 'Edge tunnel', ...edge },
   ]
 }
 
@@ -628,21 +729,79 @@ function ConnectionDiagnostics() {
   }, [c])
   if (!d) return null
   return (
-    <dl aria-label="Connection details" className="mx-1 mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-[14px] bg-mist px-3 py-2.5 text-[12px] leading-[1.45]">
-      {diagLines(d).map((l) => (
-        <div key={l.label} className="contents">
-          <dt className="text-ink-3">{l.label}</dt>
-          <dd className={cn('tabular min-w-0 break-words', l.tone)}>
-            {l.text}
-          </dd>
-        </div>
-      ))}
-    </dl>
+    <div className="mx-1 mt-2 rounded-[14px] bg-mist px-3 py-2.5">
+      <dl aria-label="Connection details" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px] leading-[1.45]">
+        {diagLines(d).map((l) => (
+          <div key={l.label} className="contents">
+            <dt className="text-ink-3">{l.label}</dt>
+            <dd className={cn('tabular min-w-0 break-words', l.tone)}>{l.text}</dd>
+          </div>
+        ))}
+      </dl>
+      <PathTester />
+    </div>
+  )
+}
+
+/** "Test edge & direct path": relay round trip, STUN reachability, verified end-to-end links. */
+function PathTester() {
+  const c = useController()
+  const [busy, setBusy] = useState(false)
+  const [r, setR] = useState<PathTest | null>(null)
+  const run = () => {
+    setBusy(true)
+    void c
+      .testPaths()
+      .then(setR)
+      .catch(() => setR(null))
+      .finally(() => setBusy(false))
+  }
+  const lines = r
+    ? [
+        {
+          label: 'Edge relay',
+          text: !r.edgeConfigured ? 'Not set up' : r.edgeMs !== null ? `Reachable · ${r.edgeMs} ms` : 'No answer',
+          tone: !r.edgeConfigured ? 'text-ink-2' : r.edgeMs !== null ? 'text-live-ink' : 'text-caution',
+        },
+        {
+          label: 'Direct (STUN)',
+          text: r.stun === 'ok' ? `Public address found · ${r.stunMs} ms` : r.stun === 'none' ? 'No public address: direct P2P across networks may fail' : 'Could not test',
+          tone: r.stun === 'ok' ? 'text-live-ink' : 'text-caution',
+        },
+        {
+          label: 'End-to-end',
+          text:
+            r.secured.direct + r.secured.edge === 0
+              ? 'No device connected yet'
+              : `Verified · ${[r.secured.direct && `${r.secured.direct} direct`, r.secured.edge && `${r.secured.edge} via edge`].filter(Boolean).join(', ')} · AES-256-GCM`,
+          tone: r.secured.direct + r.secured.edge ? 'text-live-ink' : 'text-ink-2',
+        },
+      ]
+    : []
+  return (
+    <div className="mt-2 flex flex-col gap-1.5 border-t border-hairline pt-2">
+      {r && (
+        <dl aria-label="Path test results" aria-live="polite" className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px] leading-[1.45]">
+          {lines.map((l) => (
+            <div key={l.label} className="contents">
+              <dt className="text-ink-3">{l.label}</dt>
+              <dd className={cn('tabular min-w-0 break-words', l.tone)}>{l.text}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      <Button variant="outline" size="sm" onClick={run} disabled={busy} className="self-start rounded-full">
+        {busy ? <RotateCw className="animate-spin" aria-hidden /> : <Activity aria-hidden />} {busy ? 'Testing…' : 'Test edge & direct path'}
+      </Button>
+    </div>
   )
 }
 
 function DeviceRow({ d }: { d: DeviceView }) {
   const c = useController()
+  const s = useSession()
+  const bar = useContext(BarActionsContext)
+  const hostView = s.isHost && !!bar
   const [editing, setEditing] = useState(false)
   const [nick, setNick] = useState(d.label)
   const best = d.peers[0]
@@ -712,16 +871,185 @@ function DeviceRow({ d }: { d: DeviceView }) {
                 <Pencil size={13} aria-hidden />
               </button>
             )}
+            {d.host && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#FFF5E3] px-1.5 py-px text-[11.5px] font-semibold text-[#9A5B00] ring-1 ring-[#F0A928]/35">
+                <Crown size={11} aria-hidden /> Host
+              </span>
+            )}
           </div>
         )}
         <div className="flex flex-wrap items-center gap-x-2 text-[12.5px] text-ink-2">
           <span>{d.self ? (d.peers.length > 0 ? `This device, ${d.peers.length + 1} tabs` : 'This device') : d.browser || 'Browser'}</span>
-          {!d.self && d.away && <span className="text-caution">In the background · syncs when back</span>}
+          {!d.self && d.away && (
+            <>
+              <span className="rounded-full bg-mist px-1.5 text-[11.5px] font-semibold text-ink-2">Background</span>
+              <span className="text-ink-2">syncs when back</span>
+            </>
+          )}
           {!d.self && !d.away && path && <span className={path.tone}>{path.text}</span>}
-          {!d.self && best?.latency != null && <span className="tabular">{best.latency}&nbsp;ms</span>}
+          {/* a hidden tab's timers are throttled, so its round trip says nothing about the link */}
+          {!d.self && !d.away && best?.latency != null && <span className="tabular">{best.latency}&nbsp;ms</span>}
         </div>
+        {!d.self && best?.pair && (
+          <p
+            className="tabular mt-0.5 flex items-center gap-1.5 text-[12px] text-ink-3"
+            title="Match these 4 symbols on both devices: if they match, nobody is intercepting this link"
+          >
+            <span aria-hidden className="tracking-[0.12em]">{best.pair.symbols.join('')}</span>
+            <span className="sr-only">Link safety code: {best.pair.names.join(', ')}</span>
+            <span>{best.pair.code}</span>
+          </p>
+        )}
       </div>
+      {hostView && !d.self && (
+        <div className="flex shrink-0 items-center gap-0.5">
+          {d.peers.length > 0 && (
+            <button
+              onClick={() => bar?.ask({ kind: 'host', d })}
+              className="grid size-8 place-items-center rounded-full text-ink-3 outline-none hover:bg-mist hover:text-ink focus-visible:ring-2 focus-visible:ring-brand pointer-coarse:size-10"
+              aria-label={`Make ${d.label} the host`}
+              title="Make host"
+            >
+              <Crown size={15} aria-hidden />
+            </button>
+          )}
+          <button
+            onClick={() => bar?.ask({ kind: 'remove', d })}
+            className="grid size-8 place-items-center rounded-full text-ink-3 outline-none hover:bg-[#FFEEF0] hover:text-[#D23A4B] focus-visible:ring-2 focus-visible:ring-brand pointer-coarse:size-10"
+            aria-label={`Remove ${d.label} from the session`}
+            title="Remove from session"
+          >
+            <UserX size={16} aria-hidden />
+          </button>
+        </div>
+      )}
     </li>
+  )
+}
+
+/* ------------------------------------------------------------------ host: hand over, remove */
+
+/** The host leaving (or wiping) while others stay: pick who takes over first. */
+function HandoverSheet({ mode, devices, onClose }: { mode: 'leave' | 'endme' | null; devices: DeviceView[]; onClose: () => void }) {
+  const c = useController()
+  const [busy, setBusy] = useState(false)
+  const [pick, setPick] = useState<string | null>(null)
+  const [shown, setShown] = useState<'leave' | 'endme'>('leave') // stable copy during the close animation
+  if (mode && mode !== shown) setShown(mode)
+  const chosen = devices.find((d) => d.userId === pick)?.userId ?? devices[0]?.userId
+  const wipe = shown === 'endme'
+
+  const run = async () => {
+    if (!chosen) return
+    setBusy(true)
+    if (wipe) await c.leaveAndWipe(chosen)
+    else await c.leave(chosen)
+    setBusy(false)
+    onClose()
+  }
+
+  return (
+    <Sheet
+      open={mode !== null}
+      onOpenChange={(o) => !o && !busy && onClose()}
+      title="Hand over the host role first"
+      description={
+        wipe
+          ? 'You’re the host. Pick who takes over, then this device is wiped. The others keep going.'
+          : 'You’re the host. Pick who takes over, so someone can still end the session or remove a device.'
+      }
+      size="md"
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={busy} data-autofocus>
+            <X aria-hidden /> Cancel
+          </Button>
+          <Button variant={wipe ? 'destructive' : 'default'} onClick={() => void run()} disabled={busy || !chosen}>
+            <Crown aria-hidden />
+            {busy ? 'Handing over…' : wipe ? 'Make host and wipe' : 'Make host and leave'}
+          </Button>
+        </>
+      }
+    >
+      <div role="radiogroup" aria-label="New host" className="flex flex-col gap-1.5">
+        {devices.map((d) => {
+          const on = d.userId === chosen
+          return (
+            <button
+              key={d.userId}
+              role="radio"
+              aria-checked={on}
+              onClick={() => setPick(d.userId)}
+              className={cn(
+                'flex min-h-14 items-center gap-3 rounded-[14px] px-3 text-left ring-1 outline-none transition-[background-color,box-shadow] focus-visible:ring-2 focus-visible:ring-brand',
+                on ? 'bg-brand-tint ring-brand/40' : 'ring-[#DFE6F7] hover:bg-mist',
+              )}
+            >
+              <span className="grid size-9 shrink-0 place-items-center rounded-full bg-live-tint text-live-ink">
+                <DeviceIcon device={d.device} mobile={d.mobile} size={17} />
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                <span className="truncate text-[14.5px] font-medium text-ink">{d.label}</span>
+                <span className="text-[12.5px] text-ink-2">{d.browser || 'Browser'}</span>
+              </span>
+              <span aria-hidden className={cn('grid size-5 place-items-center rounded-full ring-2', on ? 'bg-brand ring-brand' : 'ring-[#CBD5E8]')}>
+                {on && <span className="size-2 rounded-full bg-white" />}
+              </span>
+            </button>
+          )
+        })}
+      </div>
+    </Sheet>
+  )
+}
+
+/** Confirm "Make host" / "Remove from session" for another device. */
+function HostAskSheet({ ask, onClose }: { ask: HostAsk | null; onClose: () => void }) {
+  const c = useController()
+  const [busy, setBusy] = useState(false)
+  const [shown, setShown] = useState<HostAsk | null>(null)
+  if (ask && ask !== shown) setShown(ask)
+  const remove = shown?.kind === 'remove'
+  const name = shown?.d.label ?? 'this device'
+
+  const run = async () => {
+    if (!shown) return
+    setBusy(true)
+    const ok = remove ? await c.removeDevice(shown.d.userId) : await c.handOver(shown.d.userId)
+    setBusy(false)
+    if (!ok) toast.error(remove ? 'Couldn’t remove that device. Try again.' : `${name} isn’t connected right now.`)
+    onClose()
+  }
+
+  return (
+    <Sheet
+      open={ask !== null}
+      onOpenChange={(o) => !o && !busy && onClose()}
+      title={remove ? `Remove ${name} from the session?` : `Make ${name} the host?`}
+      description={
+        remove
+          ? `${name} is wiped and disconnected. Every other device moves to new codes automatically, so it can’t rejoin with the old ones. The feed stays.`
+          : `${name} will be able to end the session for everyone and remove devices. You won’t, unless they hand it back.`
+      }
+      size="sm"
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={busy} data-autofocus>
+            <X aria-hidden /> Cancel
+          </Button>
+          <Button variant={remove ? 'destructive' : 'default'} onClick={() => void run()} disabled={busy}>
+            {remove ? <UserX aria-hidden /> : <Crown aria-hidden />}
+            {busy ? (remove ? 'Removing…' : 'Handing over…') : remove ? 'Remove device' : 'Make host'}
+          </Button>
+        </>
+      }
+    >
+      {remove && (
+        <ConsequenceList
+          items={[`${name} wipes its copy of this session`, 'You and the other devices switch to new codes', 'Share the new QR code to add a device later']}
+        />
+      )}
+    </Sheet>
   )
 }
 

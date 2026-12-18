@@ -9,7 +9,7 @@ import { APP_ID, PBKDF2_ITERATIONS } from '../config'
  * from becoming a cheap oracle for brute-forcing the passcode. Only 40 bits are shown (4 × 6-bit symbols + 16-bit code).
  */
 
-const SYMBOLS: readonly (readonly [string, string])[] = [
+export const SYMBOLS: readonly (readonly [string, string])[] = [
   ['🐶', 'dog'], ['🐱', 'cat'], ['🐭', 'mouse'], ['🐹', 'hamster'], ['🐰', 'rabbit'], ['🦊', 'fox'], ['🐻', 'bear'], ['🐼', 'panda'],
   ['🐨', 'koala'], ['🐯', 'tiger'], ['🦁', 'lion'], ['🐮', 'cow'], ['🐷', 'pig'], ['🐸', 'frog'], ['🐵', 'monkey'], ['🐔', 'chicken'],
   ['🐧', 'penguin'], ['🐦', 'bird'], ['🦆', 'duck'], ['🦉', 'owl'], ['🐴', 'horse'], ['🦄', 'unicorn'], ['🐝', 'bee'], ['🦋', 'butterfly'],

@@ -4,7 +4,7 @@ import reactHooks from 'eslint-plugin-react-hooks'
 import tseslint from 'typescript-eslint'
 
 export default tseslint.config(
-  { ignores: ['dist', 'dev-dist', 'node_modules', 'scripts'] },
+  { ignores: ['dist', 'dev-dist', 'node_modules', 'scripts', 'relay-worker/.wrangler', 'relay-worker/node_modules', 'relay-worker/worker-configuration.d.ts'] },
   {
     files: ['**/*.{ts,tsx}'],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
