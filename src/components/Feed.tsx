@@ -1,16 +1,20 @@
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react'
-import { ClipboardPaste, File, Folder, Image, Inbox, LayoutGrid, Loader2, MessageSquareText, Search, SearchX, ShieldCheck, Sparkles, X, type LucideIcon } from 'lucide-react'
-import { useSession } from '../lib/session/store'
+import { Check, ChevronDown, ClipboardPaste, Copy, Download, File, Folder, ListChecks, Pin, Trash2, Image, Inbox, LayoutGrid, Loader2, MessageSquareText, Search, SearchX, ShieldCheck, Sparkles, X, type LucideIcon } from 'lucide-react'
+import { useController, useSession } from '../lib/session/store'
 import type { ItemView } from '../lib/session/controller'
 import type { ItemKind } from '../lib/transfers/items'
 import { buildIndex, matchItem, queryWords, type SearchHit } from '../lib/transfers/search'
-import { ItemCard } from './ItemCard'
+import { AlbumCard, ItemCard } from './ItemCard'
+import { useArmed, useSaveFile } from './fileActions'
+import { writeText } from '../lib/transfers/clipboard'
+import { toast } from 'sonner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import { Kbd, cn, useIsMobile } from './kit'
 import { LIQUID_LAYOUT, liquidPresence } from './motion'
 import { GRADIENT } from './look'
+import { useBackClose } from './backStack'
 
 const PairPanel = lazy(() => import('./PairPanel'))
 
@@ -48,7 +52,18 @@ export function Feed() {
     for (const it of found) c[it.meta.kind]++
     return c
   }, [found])
-  const shown: ItemView[] = filter === 'all' ? found : found.filter((i) => i.meta.kind === filter)
+  const [fromUser, setFromUser] = useState<string | null>(null)
+  const [selected, setSelected] = useState<Set<string> | null>(null)
+  useBackClose(selected !== null, () => setSelected(null))
+  const senders = useMemo(() => {
+    const m = new Map<string, string>()
+    for (const it of s.items) if (!m.has(it.meta.from.userId)) m.set(it.meta.from.userId, it.fromLabel)
+    return [...m.entries()]
+  }, [s.items])
+  const byKind: ItemView[] = filter === 'all' ? found : found.filter((i) => i.meta.kind === filter)
+  const bySender = fromUser ? byKind.filter((i) => i.meta.from.userId === fromUser) : byKind
+  // pinned items first (newest pin order kept), then everything else newest first
+  const shown: ItemView[] = useMemo(() => [...bySender.filter((i) => i.pinned), ...bySender.filter((i) => !i.pinned)], [bySender])
   const searching = words.length > 0
   const alone = s.devices.filter((d) => !d.self).length === 0
   const mobile = useIsMobile()
@@ -126,7 +141,39 @@ export function Feed() {
             </TabsList>
           </LayoutGroup>
         </div>
+        <div className="flex w-full items-center gap-2 md:contents">
         {s.items.length > 0 && <SearchBox value={query} onChange={setQuery} />}
+        {senders.length > 1 && (
+          <label className="relative inline-flex h-10 items-center pointer-coarse:h-11">
+            <span className="sr-only">Show items from</span>
+            <select
+              value={fromUser ?? ''}
+              onChange={(e) => setFromUser(e.target.value || null)}
+              className="h-full appearance-none rounded-full bg-white/90 pr-8 pl-3.5 text-[14px] font-medium text-ink ring-1 ring-[#DFE6F7] outline-none focus-visible:ring-2 focus-visible:ring-[#2878F0]"
+            >
+              <option value="">All devices</option>
+              {senders.map(([uid, label]) => (
+                <option key={uid} value={uid}>
+                  From {label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown size={15} aria-hidden className="pointer-events-none absolute right-3 text-ink-2" />
+          </label>
+        )}
+        {s.items.length > 0 && (
+          <button
+            onClick={() => setSelected(selected ? null : new Set())}
+            aria-pressed={!!selected}
+            className={cn(
+              'inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full px-4 text-[14px] font-semibold outline-none ring-1 md:h-10 transition-[background-color] focus-visible:ring-2 focus-visible:ring-[#2878F0] pointer-coarse:h-11',
+              selected ? 'bg-[#1F63D6] text-white ring-[#1F63D6]' : 'bg-white/90 text-ink ring-[#DFE6F7] hover:bg-white',
+            )}
+          >
+            <ListChecks size={16} aria-hidden /> {selected ? 'Done' : 'Select'}
+          </button>
+        )}
+        </div>
         {s.restoredCount > 0 && (
           <span className="inline-flex min-h-9 max-w-full items-center gap-2 rounded-full bg-[#ECFBF4] px-3.5 py-1.5 text-[13px] font-medium text-[#0B6B47] ring-1 ring-[#16B879]/25">
             <ShieldCheck size={16} aria-hidden className="text-[#16B879]" />
@@ -155,10 +202,94 @@ export function Feed() {
             <Empty filter={filter} />
           )
         ) : (
-          <CardLayout key={filter} items={shown} hits={hits} newest={s.items[0]?.meta.id} />
+          <CardLayout
+            key={filter}
+            items={shown}
+            hits={hits}
+            newest={s.items[0]?.meta.id}
+            selected={selected}
+            onSelect={(id) =>
+              setSelected((cur) => {
+                if (!cur) return cur
+                const next = new Set(cur)
+                if (next.has(id)) next.delete(id)
+                else next.add(id)
+                return next
+              })
+            }
+          />
         )}
       </TabsContent>
+      {selected && <SelectionBar ids={selected} items={s.items} onDone={() => setSelected(null)} onAll={() => setSelected(new Set(shown.map((i) => i.meta.id)))} />}
     </Tabs>
+  )
+}
+
+/** Bulk actions for the cards picked in Select mode. */
+function SelectionBar({ ids, items, onDone, onAll }: { ids: Set<string>; items: ItemView[]; onDone: () => void; onAll: () => void }) {
+  const c = useController()
+  const save = useSaveFile()
+  const [armed, fire] = useArmed()
+  const picked = items.filter((i) => ids.has(i.meta.id))
+  const texts = picked.filter((i) => i.meta.kind === 'text').map((i) => i.meta.text ?? '')
+  const files = picked.flatMap((i) => (i.meta.kind === 'folder' ? [] : i.files.map((f, idx) => ({ id: i.meta.id, idx, name: f.entry.name, complete: f.complete }))))
+  const btn = 'inline-flex h-10 items-center gap-1.5 rounded-full px-3.5 text-[14px] font-semibold outline-none transition-[background-color] focus-visible:ring-2 focus-visible:ring-[#2878F0] disabled:opacity-40 pointer-coarse:h-11 [&_svg]:size-4'
+  // phone: icon over label in an even 4-up row; desktop: one pill row
+  const act = 'flex h-14 flex-col items-center justify-center gap-1 rounded-[16px] text-[12.5px] font-semibold outline-none transition-[background-color] focus-visible:ring-2 focus-visible:ring-[#2878F0] disabled:opacity-40 md:h-10 md:flex-row md:gap-1.5 md:rounded-full md:px-3.5 md:text-[14px] [&_svg]:size-[18px] md:[&_svg]:size-4'
+  return (
+    <div className="fixed inset-x-0 bottom-[calc(env(safe-area-inset-bottom)+1rem)] z-40 flex justify-center px-3" role="toolbar" aria-label="Selected items">
+      <div className="flex w-full max-w-md flex-col gap-1 rounded-[24px] bg-white/95 p-2 shadow-[0_18px_40px_-18px_rgb(17_26_53/0.45)] ring-1 ring-[#DFE6F7] backdrop-blur md:w-auto md:max-w-full md:flex-row md:items-center md:gap-1.5 md:p-1.5">
+        <div className="flex items-center gap-1 md:contents">
+        <span className="tabular flex-1 px-3 text-[14px] font-semibold text-ink md:flex-none">{ids.size} selected</span>
+        <button className={cn(btn, 'text-[#1F63D6] hover:bg-[#EEF3FF]')} onClick={onAll}>
+          All
+        </button>
+        <button className={cn(btn, 'bg-[#1F63D6] text-white hover:bg-[#1A56BD] md:order-last')} onClick={onDone}>
+          Done
+        </button>
+        </div>
+        <div className="grid grid-cols-4 gap-1 md:contents">
+        <button className={cn(act, 'hover:bg-[#EEF3FF]')} disabled={!picked.length} onClick={() => picked.forEach((i) => c.togglePin(i.meta.id))}>
+          <Pin aria-hidden /> Pin
+        </button>
+        <button
+          className={cn(act, 'hover:bg-[#EEF3FF]')}
+          disabled={!texts.length}
+          onClick={async () => {
+            try {
+              await writeText(texts.join('\n\n'))
+              picked.filter((i) => i.meta.kind === 'text').forEach((i) => c.markReceipt(i.meta.id, 'copied'))
+              toast.success(texts.length === 1 ? 'Copied' : `${texts.length} texts copied`, { id: 'copied', duration: 1400 })
+            } catch {
+              toast.error('Couldn’t copy. Try again.')
+            }
+          }}
+        >
+          <Copy aria-hidden /> Copy
+        </button>
+        <button
+          className={cn(act, 'hover:bg-[#EEF3FF]')}
+          disabled={!files.some((f) => f.complete)}
+          onClick={async () => {
+            for (const f of files) if (f.complete) await save(f.id, f.idx, f.name)
+          }}
+        >
+          <Download aria-hidden /> Save
+        </button>
+        <button
+          className={cn(act, armed ? 'bg-[#FFEEF0] text-[#D23A4B]' : 'text-[#D23A4B] hover:bg-[#FFEEF0]')}
+          disabled={!picked.length}
+          onClick={() => {
+            if (!fire()) return
+            picked.forEach((i) => c.deleteItem(i.meta.id))
+            onDone()
+          }}
+        >
+          <Trash2 aria-hidden /> {armed ? 'Sure?' : 'Delete'}
+        </button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -177,16 +308,25 @@ const SPAN_GUESS = 64
  * instead of leaving a hole beside a tall image. Columns follow the window width.
  */
 function CardLayout({
-  items,
+  items: flat,
   hits,
   newest,
+  selected,
+  onSelect,
 }: {
   items: ItemView[]
   hits: Map<string, SearchHit> | null
   /** the most recent item of the whole session (not of this tab or search), so the tag never marks an older card */
   newest: string | undefined
+  /** Select mode: the picked ids (null = off) */
+  selected: Set<string> | null
+  onSelect: (id: string) => void
 }) {
   const reduced = useReducedMotion()
+  // photos sent together collapse into one album card (only while not picking single cards)
+  const groups = useMemo(() => albumGroups(flat, !!selected), [flat, selected])
+  const items = groups.map((g) => g[0]!)
+  const albumOf = new Map(groups.map((g) => [g[0]!.meta.id, g]))
   // remounted per filter: cards cascade in once, newest first; later arrivals have no delay
   const rank = new Map(items.map((it, i) => [it.meta.id, i]))
   const [spans, setSpans] = useState<Record<string, number>>({})
@@ -257,7 +397,28 @@ function CardLayout({
                 className="relative min-w-0"
               >
                 {item.meta.id === newest && <NewestTag />}
-                <ItemCard item={item} />
+                {(albumOf.get(item.meta.id)?.length ?? 1) > 1 ? <AlbumCard items={albumOf.get(item.meta.id)!} /> : <ItemCard item={item} />}
+                {selected && (
+                  <button
+                    onClick={() => onSelect(item.meta.id)}
+                    aria-pressed={selected.has(item.meta.id)}
+                    aria-label={`Select ${item.title}`}
+                    className={cn(
+                      'absolute inset-0 z-20 rounded-[24px] outline-none transition-[background-color,box-shadow] focus-visible:ring-2 focus-visible:ring-[#2878F0]',
+                      selected.has(item.meta.id) ? 'bg-[#2878F0]/8 ring-2 ring-[#2878F0]' : 'hover:bg-[#2878F0]/4',
+                    )}
+                  >
+                    <span
+                      aria-hidden
+                      className={cn(
+                        'absolute top-2 left-2 grid size-7 md:top-3.5 md:right-3.5 md:left-auto place-items-center rounded-full ring-2 ring-white shadow',
+                        selected.has(item.meta.id) ? 'bg-[#2878F0] text-white' : 'bg-white/90 text-transparent ring-[#C9D6F2]',
+                      )}
+                    >
+                      <Check size={14} strokeWidth={3} />
+                    </span>
+                  </button>
+                )}
                 {hit && hit.files.length > 0 && <FolderHits hit={hit} />}
               </motion.li>
             )
@@ -266,6 +427,18 @@ function CardLayout({
       </motion.ul>
     </LayoutGroup>
   )
+}
+
+/** Consecutive photos that share a send group become one album; everything else stays single. */
+function albumGroups(items: ItemView[], off: boolean): ItemView[][] {
+  const out: ItemView[][] = []
+  for (const it of items) {
+    const last = out[out.length - 1]
+    const g = it.meta.group
+    if (!off && g && it.meta.kind === 'image' && !it.pinned && last && last[0]!.meta.group === g && last[0]!.meta.kind === 'image' && !last[0]!.pinned) last.push(it)
+    else out.push([it])
+  }
+  return out
 }
 
 /** Marks the most recent item, so the start of the feed reads as "latest". */
@@ -291,6 +464,7 @@ function FolderHits({ hit }: { hit: SearchHit }) {
 /** Searches everything in this session: text, links, code, file and folder names, files inside folders, types, senders. */
 function SearchBox({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const ref = useRef<HTMLInputElement>(null)
+  const mobile = useIsMobile()
   const mac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
   // Ctrl+K / ⌘K jumps to search from anywhere in the session
   useEffect(() => {
@@ -305,7 +479,7 @@ function SearchBox({ value, onChange }: { value: string; onChange: (v: string) =
     return () => window.removeEventListener('keydown', onKey)
   }, [])
   return (
-    <div role="search" className="relative w-full md:w-auto md:max-w-[460px] md:min-w-[260px] md:flex-1">
+    <div role="search" className="relative min-w-0 flex-1 md:w-auto md:max-w-[460px] md:min-w-[260px] md:flex-1">
       <Search size={17} className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[#2878F0]" aria-hidden />
       <input
         ref={ref}
@@ -322,7 +496,7 @@ function SearchBox({ value, onChange }: { value: string; onChange: (v: string) =
             onChange('')
           }
         }}
-        placeholder="Search text, files, folders…"
+        placeholder={mobile ? 'Search…' : 'Search text, files, folders…'}
         aria-label="Search everything shared in this session"
         className="h-11 w-full rounded-full bg-white/90 pr-20 pl-10 text-[14.5px] text-ink shadow-[0_1px_2px_rgb(17_26_53/0.04)] ring-1 ring-[#DFE6F7] outline-none transition-[box-shadow] placeholder:text-[#8A94AD] focus:ring-2 focus:ring-[#2878F0]/60 [&::-webkit-search-cancel-button]:appearance-none"
       />

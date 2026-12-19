@@ -17,6 +17,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { cn } from 'cn'
+import { useBackClose } from './backStack'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import {
   Drawer,
@@ -184,6 +185,7 @@ const focusPreferred = (e: Event) => {
  */
 export function Sheet({ open, onOpenChange, title, description, children, footer, size = 'md', bare, className }: SheetProps) {
   const mobile = useIsMobile()
+  useBackClose(open, () => onOpenChange(false))
   if (mobile) {
     return (
       <Drawer open={open} onOpenChange={onOpenChange} repositionInputs={false}>

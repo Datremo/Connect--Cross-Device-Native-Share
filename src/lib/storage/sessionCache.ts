@@ -33,6 +33,8 @@ export interface CachedState {
   aliases?: string[]
   /** who copied / saved which item */
   receipts?: Receipt[]
+  /** items pinned on this device (local only, never sent) */
+  pins?: string[]
 }
 
 export interface Restored {

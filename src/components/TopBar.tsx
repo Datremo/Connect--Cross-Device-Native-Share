@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { Activity, Check, ChevronDown, CloudDownload, Crown, LogOut, MoreHorizontal, MoreVertical, Pencil, Plus, Power, QrCode, Radio, RotateCw, Trash2, Users, UserX, X, type LucideIcon } from 'lucide-react'
+import { Activity, Check, ChevronDown, ClipboardCheck, CloudDownload, Crown, LogOut, MoreHorizontal, MoreVertical, Pencil, Plus, Power, QrCode, Radio, RotateCw, Trash2, Users, UserX, X, type LucideIcon } from 'lucide-react'
 import { buildJoinLink } from '../lib/p2p/credentials'
 import { useController, useSession } from '../lib/session/store'
 import type { ConnDiag, ConnStatus, DeviceView, PathTest, PeerView } from '../lib/session/controller'
@@ -323,6 +323,7 @@ function DesktopBar({ onConfirm }: { onConfirm: (c: Confirm) => void }) {
           </PopoverTrigger>
           <PopoverContent align="end" className="w-80">
             <PreloadToggle />
+            <AutoCopyToggle />
             <NetworkSettingsButton />
             <Separator className="my-1" />
             <PersistenceNote />
@@ -479,6 +480,7 @@ function SessionMenuSheet({ open, onOpenChange, onConfirm }: { open: boolean; on
             Connect another device
           </MenuRow>
           <PreloadToggle large />
+          <AutoCopyToggle large />
           <NetworkSettingsButton large />
           <MenuRow
             icon={LogOut}
@@ -572,12 +574,40 @@ function MenuRow({ icon: Icon, children, onClick, large }: { icon: LucideIcon; c
 function PreloadToggle({ large }: { large?: boolean }) {
   const c = useController()
   const s = useSession()
-  const on = s.autoPreload
+  return (
+    <SwitchRow
+      large={large}
+      on={s.autoPreload}
+      onToggle={() => c.setAutoPreload(!s.autoPreload)}
+      icon={CloudDownload}
+      label="Auto-preload small files (<16 MB)"
+      hint={s.autoPreload ? 'Fetched into this browser on arrival' : 'Manual: nothing moves until you tap Fetch or Save'}
+    />
+  )
+}
+
+/** Received text lands on this device's clipboard by itself (this device only). */
+function AutoCopyToggle({ large }: { large?: boolean }) {
+  const c = useController()
+  const s = useSession()
+  return (
+    <SwitchRow
+      large={large}
+      on={s.autoCopy}
+      onToggle={() => c.setAutoCopy(!s.autoCopy)}
+      icon={ClipboardCheck}
+      label="Copy received text automatically"
+      hint={s.autoCopy ? 'New text is on this device’s clipboard: just paste' : 'Off: tap Copy on a card'}
+    />
+  )
+}
+
+function SwitchRow({ large, on, onToggle, icon: Icon, label, hint }: { large?: boolean; on: boolean; onToggle: () => void; icon: LucideIcon; label: string; hint: string }) {
   return (
     <button
       role="switch"
       aria-checked={on}
-      onClick={() => c.setAutoPreload(!on)}
+      onClick={onToggle}
       className={cn(
         'flex w-full items-center gap-3 rounded-[12px] px-3 text-left text-ink transition-[background-color] hover:bg-mist active:bg-mist-strong',
         large ? 'min-h-16 py-2 text-[15px] font-medium' : 'min-h-12 py-1.5 text-[14px]',
@@ -585,14 +615,14 @@ function PreloadToggle({ large }: { large?: boolean }) {
     >
       {large ? (
         <span className="grid size-9 shrink-0 place-items-center rounded-full bg-mist text-ink-2">
-          <CloudDownload size={17} aria-hidden />
+          <Icon size={17} aria-hidden />
         </span>
       ) : (
-        <CloudDownload size={16} className="shrink-0 text-ink-2" aria-hidden />
+        <Icon size={16} className="shrink-0 text-ink-2" aria-hidden />
       )}
       <span className="flex min-w-0 flex-1 flex-col leading-tight">
-        <span>Auto-preload small files (&lt;16 MB)</span>
-        <span className="mt-0.5 text-[12px] font-normal text-ink-2">{on ? 'Fetched into this browser on arrival' : 'Manual: nothing moves until you tap Fetch or Save'}</span>
+        <span>{label}</span>
+        <span className="mt-0.5 text-[12px] font-normal text-ink-2">{hint}</span>
       </span>
       <span aria-hidden className={cn('relative h-6 w-10 shrink-0 rounded-full transition-colors duration-300', on ? 'bg-[#2878F0]' : 'bg-[#CBD5E8]')}>
         <span className={cn('absolute top-0.5 left-0.5 size-5 rounded-full bg-white shadow-[0_1px_3px_rgb(17_26_53/0.25)] transition-transform duration-300 ease-spring', on && 'translate-x-4')} />

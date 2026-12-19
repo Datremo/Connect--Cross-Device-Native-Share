@@ -14,6 +14,7 @@ import { ConsequenceList } from './kit'
 import { useDispatchIngest } from './dispatch'
 import { SessionUiContext, type PreviewTarget, type SessionUi } from './sessionUi'
 import { useSessions } from './sessions'
+import { useBackGuard } from './backStack'
 
 const Lightbox = lazy(() => import('./Lightbox'))
 const PairSheet = lazy(() => import('./PairSheet'))
@@ -44,6 +45,7 @@ const isEditable = (el: EventTarget | null): boolean =>
 function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'controller'>) {
   const c = useController()
   const s = useSession()
+  useBackGuard(true)
   const dispatch = useDispatchIngest()
   const [preview, setPreview] = useState<PreviewTarget | null>(null)
   const [reading, setReading] = useState<string | null>(null)
@@ -101,6 +103,9 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
           }
           case 'item-received':
             say(`Received ${e.title} from ${e.from}`)
+            break
+          case 'auto-copied':
+            toast.success('Copied to clipboard', { id: 'copied', duration: 1600, description: e.title })
             break
           case 'error':
             toast.error(e.message)

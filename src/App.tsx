@@ -195,6 +195,12 @@ export default function App() {
     booted.current = true
     void SessionCache.purgeExpired()
     if (bootShare) void takeSharedPayload().then((p) => p && setShared(p))
+    // "Open with Connect" from the OS file manager (manifest file_handlers, installed app only)
+    const lq = (window as unknown as { launchQueue?: { setConsumer: (fn: (p: { files?: FileSystemFileHandle[] }) => void) => void } }).launchQueue
+    lq?.setConsumer((params) => {
+      if (!params.files?.length) return
+      void Promise.all(params.files.map((h) => h.getFile())).then((files) => setShared({ files, text: '' }))
+    })
     const restore = async (saved: Credentials[]) => {
       const [first, ...rest] = saved
       // all at once: each unlocks its own cache and joins its own room in parallel

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { ArrowUp, Camera, ClipboardPaste, FilePlus2, FolderPlus, Images, Loader2, Sparkles, Zap, type LucideIcon } from 'lucide-react'
+import { ChevronDown, Hourglass, Monitor, Users, ArrowUp, Camera, ClipboardPaste, FilePlus2, FolderPlus, Images, Loader2, Sparkles, Zap, type LucideIcon } from 'lucide-react'
 import { toast } from 'sonner'
-import { useSession } from '../lib/session/store'
+import { useController, useSession } from '../lib/session/store'
 import { canReadClipboard, clipFingerprint, isAppClipboard, lastSeenClipboard, readClipboard, setLastSeenClipboard } from '../lib/transfers/clipboard'
 import { fromDirectoryInput, supportsDirectoryPicker } from '../lib/transfers/ingest'
 import { useDispatchIngest } from './dispatch'
+import { canScreenshot, captureScreenshot } from '../lib/transfers/screenshot'
 import { Button } from './ui/button'
 import { Hint, Kbd, Sheet, cn, haptic, useIsMobile } from './kit'
 import { LIQUID_CLOSE, LIQUID_OPEN } from './motion'
@@ -19,6 +20,29 @@ export function Composer() {
   const s = useSession()
   const mobile = useIsMobile()
   const dispatch = useDispatchIngest()
+  const shotSupported = canScreenshot()
+  const screenshot = async () => {
+    if (disabled) return
+    try {
+      const file = await captureScreenshot()
+      dispatch({ text: undefined, files: [file], folders: [] })
+    } catch (e) {
+      // closing the browser's picker is a choice, not an error
+      if (!(e instanceof DOMException && e.name === 'NotAllowedError')) toast.error('Couldn’t take the screenshot. Try again.')
+    }
+  }
+  // Alt+Shift+S while Connect is in front: pick a screen or window, one frame goes to your devices
+  useEffect(() => {
+    if (!shotSupported) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyS') {
+        e.preventDefault()
+        void screenshot()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
   const [text, setText] = useState('')
   const [reading, setReading] = useState(false)
   const [attachOpen, setAttachOpen] = useState(false)
@@ -100,6 +124,8 @@ export function Composer() {
         denied
           ? `Clipboard access was denied. Allow it in this site’s settings, or press ${MOD}+V.`
           : `This browser can’t read the clipboard here. Press ${MOD}+V or paste into the box.`,
+        // the button press is a fresh user gesture, which is often all the browser wanted
+        { id: 'paste-failed', duration: 8000, action: { label: 'Try again', onClick: () => void pasteAndSend() } },
       )
     } finally {
       setReading(false)
@@ -182,8 +208,8 @@ export function Composer() {
       autoComplete="off"
       onChange={(e) => setText(e.target.value)}
       onKeyDown={(e) => {
-        // desktop: Enter sends, Shift+Enter is a newline. Touch keyboards keep Enter as newline.
-        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && window.matchMedia('(pointer:fine)').matches) {
+        // Enter sends everywhere; Shift+Enter is a newline.
+        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
           e.preventDefault()
           sendText()
         }
@@ -214,6 +240,17 @@ export function Composer() {
         {mobile && <AttachTile icon={Camera} label="Take a photo" tone="bg-[#f3e8ff] text-[#7e22ce]" onClick={() => pick(cameraRef)} />}
         <AttachTile icon={FilePlus2} label="Files" tone="bg-[#e0e7ff] text-[#4338ca]" onClick={() => pick(filesRef)} />
         {dirSupported && <AttachTile icon={FolderPlus} label="Folder" tone="bg-[#fef3c7] text-[#a16207]" onClick={() => pick(folderRef)} />}
+        {shotSupported && (
+          <AttachTile
+            icon={Monitor}
+            label="Screenshot (Alt+Shift+S)"
+            tone="bg-[#dcfce7] text-[#15803d]"
+            onClick={() => {
+              setAttachOpen(false)
+              void screenshot()
+            }}
+          />
+        )}
       </div>
     </Sheet>
   )
@@ -257,15 +294,20 @@ export function Composer() {
               </Button>
             </motion.span>
           </div>
+          {!clipSupported && (
+            <div className="mt-2 flex items-center justify-end border-t border-[#E6ECF8] pt-1">
+              <SendOptions compact />
+            </div>
+          )}
           {clipSupported && (
-            <div className="mt-2 flex items-center gap-3 border-t border-[#E6ECF8] pt-1">
+            <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-[#E6ECF8] pt-1">
               <button
                 type="button"
                 role="switch"
                 aria-checked={auto}
                 onClick={() => void toggleAuto()}
                 disabled={disabled}
-                className="inline-flex h-10 items-center gap-2.5 rounded-full pr-1.5 pl-2 text-[14px] font-semibold text-[#111A35] outline-none transition-[background-color] active:bg-[#F2F5FD] focus-visible:ring-2 focus-visible:ring-[#2878F0] disabled:opacity-50"
+                className="inline-flex h-10 shrink-0 items-center gap-2 rounded-full pr-1 pl-1.5 text-[14px] whitespace-nowrap font-semibold text-[#111A35] outline-none transition-[background-color] active:bg-[#F2F5FD] focus-visible:ring-2 focus-visible:ring-[#2878F0] disabled:opacity-50"
               >
                 <Sparkles size={17} aria-hidden className={auto ? 'text-[#7A6BFF]' : 'text-[#56627E]'} />
                 Auto-send
@@ -284,6 +326,9 @@ export function Composer() {
                   />
                 </span>
               </button>
+              <div className="ml-auto">
+                <SendOptions compact />
+              </div>
               <span className="ml-auto hidden items-center gap-1 border-l border-[#E6ECF8] pl-3 text-[13px] text-[#56627E] pointer-fine:flex" aria-hidden>
                 <Kbd>{MOD}</Kbd>
                 <Kbd>V</Kbd>
@@ -352,6 +397,7 @@ export function Composer() {
               <Kbd>/</Kbd>
               <span className="ml-1">to type</span>
             </span>
+            <SendOptions />
             {clipSupported && (
               <Hint label="When you come back to this tab, send whatever is new on your clipboard">
                 <button
@@ -419,5 +465,104 @@ function SendGlyph({ launches }: { launches: number }) {
         <ArrowUp aria-hidden />
       </motion.span>
     </AnimatePresence>
+  )
+}
+
+const TTLS: { label: string; ms: number | null }[] = [
+  { label: 'Keep', ms: null },
+  { label: '1 min', ms: 60_000 },
+  { label: '10 min', ms: 600_000 },
+  { label: '1 hour', ms: 3_600_000 },
+  { label: '1 day', ms: 86_400_000 },
+]
+
+/** Who gets the next items, and whether they delete themselves. Applies until changed. */
+function SendOptions({ compact = false }: { compact?: boolean }) {
+  const c = useController()
+  const s = useSession()
+  const others = s.devices.filter((d) => !d.self)
+  const to = c.sendOptions.to?.[0] ?? ''
+  const ttl = c.sendOptions.ttlMs
+  if (compact) {
+    const toLabel = others.find((d) => d.userId === to)?.label
+    const ttlLabel = TTLS.find((x) => x.ms === ttl && x.ms)?.label
+    // phone row: the pills carry an icon and the shortest value, so Auto-send + both fit 360 px
+    const pill = 'relative inline-flex h-9 items-center gap-1 rounded-full pr-2 pl-2.5 text-[13px] font-semibold ring-1'
+    return (
+      <div className="flex items-center gap-1.5">
+        <label className={cn(pill, toLabel ? 'bg-[#EAF1FF] text-[#1F63D6] ring-[#C9DAFB]' : 'bg-[#F5F7FC] text-[#34405E] ring-[#E3E9F6]')}>
+          <Users size={14} aria-hidden />
+          <span className="max-w-[6rem] truncate">{toLabel ?? 'All'}</span>
+          <ChevronDown size={14} aria-hidden className="opacity-60" />
+          <select
+            aria-label="Send to"
+            value={toLabel ? to : ''}
+            onChange={(e) => c.setSendOptions({ to: e.target.value ? [e.target.value] : null })}
+            className="absolute inset-0 cursor-pointer opacity-0"
+          >
+            <option value="">To everyone</option>
+            {others.map((d) => (
+              <option key={d.userId} value={d.userId}>
+                Only to {d.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className={cn(pill, ttlLabel ? 'bg-[#FFF5E3] text-[#9A5B00] ring-[#F5DDB0]' : 'bg-[#F5F7FC] text-[#34405E] ring-[#E3E9F6]')}>
+          <Hourglass size={13} aria-hidden />
+          <span className={ttlLabel ? undefined : 'sr-only'}>{ttlLabel ?? 'Keep'}</span>
+          <ChevronDown size={14} aria-hidden className="opacity-60" />
+          <select
+            aria-label="Delete after"
+            value={String(ttl ?? '')}
+            onChange={(e) => c.setSendOptions({ ttlMs: e.target.value ? Number(e.target.value) : null })}
+            className="absolute inset-0 cursor-pointer opacity-0"
+          >
+            {TTLS.map((x) => (
+              <option key={x.label} value={String(x.ms ?? '')}>
+                {x.ms ? `Delete after ${x.label}` : 'Keep until deleted'}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+    )
+  }
+  const sel =
+    'h-9 appearance-none rounded-full bg-[#F2F5FD] pr-7 pl-3 text-[13.5px] font-semibold text-[#111A35] outline-none ring-1 ring-transparent transition-[background-color] hover:bg-[#E9EEFB] focus-visible:ring-2 focus-visible:ring-[#2878F0] pointer-coarse:h-10'
+  return (
+    <div className="flex items-center gap-2">
+      <label className="relative inline-flex items-center">
+        <span className="sr-only">Send to</span>
+        <select
+          value={others.some((d) => d.userId === to) ? to : ''}
+          onChange={(e) => c.setSendOptions({ to: e.target.value ? [e.target.value] : null })}
+          className={cn(sel, to && 'bg-[#EAF1FF] text-[#1F63D6]')}
+        >
+          <option value="">To everyone</option>
+          {others.map((d) => (
+            <option key={d.userId} value={d.userId}>
+              Only to {d.label}
+            </option>
+          ))}
+        </select>
+        <ChevronDown size={14} aria-hidden className="pointer-events-none absolute right-2.5 text-[#56627E]" />
+      </label>
+      <label className="relative inline-flex items-center">
+        <span className="sr-only">Delete after</span>
+        <select
+          value={String(ttl ?? '')}
+          onChange={(e) => c.setSendOptions({ ttlMs: e.target.value ? Number(e.target.value) : null })}
+          className={cn(sel, ttl && 'bg-[#FFF5E3] text-[#9A5B00]')}
+        >
+          {TTLS.map((t) => (
+            <option key={t.label} value={String(t.ms ?? '')}>
+              {t.ms ? `Delete after ${t.label}` : 'Keep until deleted'}
+            </option>
+          ))}
+        </select>
+        <ChevronDown size={14} aria-hidden className="pointer-events-none absolute right-2.5 text-[#56627E]" />
+      </label>
+    </div>
   )
 }

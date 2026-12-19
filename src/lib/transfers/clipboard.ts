@@ -177,3 +177,10 @@ export async function writeImage(blob: Blob): Promise<void> {
   await navigator.clipboard.write([new ClipboardItem({ 'image/png': toPng(blob) })])
   markAppClipboard(await fp)
 }
+
+/** What to tell the user when an image could not go onto the clipboard. */
+export function imageCopyError(e: unknown): string {
+  return (e as Error)?.name === 'NotAllowedError'
+    ? 'Clipboard access was blocked here. Allow it for this site, or use Save.'
+    : 'This browser can’t copy images. Use Save instead.'
+}

@@ -32,6 +32,12 @@ export interface ItemMeta {
   files: FileEntry[]
   totalSize: number
   chunkSize: number
+  /** only these devices (userIds) receive it; absent = everyone in the session */
+  to?: string[]
+  /** every device deletes it at this time (ms since epoch); absent = kept */
+  expiresAt?: number
+  /** items sent together in one go (photos, files) share this id, so the feed shows them as one album */
+  group?: string
 }
 
 export const chunkCount = (size: number, chunkSize = CHUNK_SIZE): number =>
@@ -122,6 +128,9 @@ export function isValidItemMeta(v: unknown): v is ItemMeta {
   if (m.text !== undefined && !isStr(m.text, 2 * 1024 * 1024)) return false
   if (m.textFormat !== undefined && (typeof m.textFormat !== 'string' || !FORMATS.includes(m.textFormat))) return false
   if (m.name !== undefined && !isStr(m.name, 512)) return false
+  if (m.to !== undefined && (!Array.isArray(m.to) || m.to.length > 16 || !m.to.every((u) => isStr(u, 256)))) return false
+  if (m.expiresAt !== undefined && !isNum(m.expiresAt)) return false
+  if (m.group !== undefined && !isStr(m.group, 64)) return false
   if (!Array.isArray(m.files) || m.files.length > MAX_FILES_PER_ITEM) return false
   let total = 0
   for (const f of m.files as unknown[]) {

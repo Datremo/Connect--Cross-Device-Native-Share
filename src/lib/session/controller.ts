@@ -40,7 +40,7 @@ import type { IngestedFolder } from '../transfers/ingest'
 import { chunkCount, classifyText, isImageType, itemTitle, safeBlobType, type FileEntry, type ItemKind, type ItemMeta } from '../transfers/items'
 import { zipFiles } from '../transfers/zip'
 import { chunkDigest, rootDigest, sameDigest } from '../transfers/integrity'
-import { forgetAppClipboard, normalizeClipText } from '../transfers/clipboard'
+import { forgetAppClipboard, normalizeClipText, writeText as writeClipText } from '../transfers/clipboard'
 import { SaveCancelled, type SaveSink } from '../transfers/streamSave'
 import { Emitter } from '../util/emitter'
 import { fileKey, parseFileKey, randomId } from '../util/ids'
@@ -164,6 +164,12 @@ export interface SendStatus {
   delivered: boolean
 }
 
+export interface TransferSpeed {
+  bytes: number
+  ms: number
+  path: PathKind | null
+}
+
 export type ItemState = 'ready' | 'fetching' | 'saving' | 'stalled' | 'remote' | 'error'
 
 export interface ItemView {
@@ -186,6 +192,14 @@ export interface ItemView {
   receipts: ReceiptView[]
   /** sent from here while the other devices were reconnecting: goes out the moment one is back */
   pendingSync: boolean
+  /** pinned on this device: stays at the top of the feed */
+  pinned: boolean
+  /** download paused by the user (Resume continues from the next missing chunk) */
+  paused: boolean
+  /** how the last download went: size, time, path */
+  speed: TransferSpeed | null
+  /** sent only to these devices (names), null = everyone */
+  toLabels: string[] | null
 }
 
 export interface SessionIssue {
@@ -215,6 +229,8 @@ export interface SessionSnapshot {
   restoredCount: number
   /** off = strict manual pull: no file bytes move until the user taps Fetch or Save */
   autoPreload: boolean
+  /** received text goes straight onto this device's clipboard (opt-in, this device only) */
+  autoCopy: boolean
   fingerprint: Fingerprint | null
 }
 
@@ -222,6 +238,7 @@ export type SessionEvent =
   | { type: 'device-joined'; label: string }
   | { type: 'device-left'; label: string; left?: boolean }
   | { type: 'item-received'; title: string; from: string }
+  | { type: 'auto-copied'; title: string }
   | { type: 'ended'; by: string }
   /** the session moved to new codes after a device was removed (`by`: the host's name, or 'you') */
   | { type: 'rekeyed'; from: string; to: string; by: string; removed?: string }
@@ -270,6 +287,7 @@ interface StreamRec {
 
 const STREAM_ACTIVE = new Set<StreamView['phase']>(['opening', 'saving', 'verifying'])
 const AUTO_PRELOAD_KEY = 'cb.autopreload'
+const AUTO_COPY_KEY = 'cb.autocopy'
 
 /** A device that drops and returns within this window (refresh, app switch) gets no left / joined toasts. */
 const LEAVE_GRACE_MS = 12_000
@@ -417,6 +435,10 @@ interface ItemRec {
   zipping: number | null
   version: number
   view: ItemView | null
+  /** the user paused this download: nothing is pulled until Resume */
+  paused: boolean
+  /** last finished download: bytes, time taken, and the path it came over */
+  speed: TransferSpeed | null
   /** `${userId}:${action}` → latest receipt */
   receipts: Map<string, Receipt>
 }
@@ -504,6 +526,10 @@ export class SessionController extends Emitter {
 
   private items = new Map<string, ItemRec>()
   private peers = new Map<string, PeerRec>()
+  /** pinned item ids (this device only) */
+  private pins = new Set<string>()
+  /** applied to the next items sent from here: targets (userIds) and time to live */
+  sendOptions: { to: string[] | null; ttlMs: number | null } = { to: null, ttlMs: null }
   private holders = new Map<string, Set<string>>() // fileKey → peerIds holding it complete
   private userHave = new Map<string, Set<string>>() // userId → fileKeys complete
   private inflight = new Map<string, number>() // peerId → in-flight chunk requests
@@ -579,6 +605,15 @@ export class SessionController extends Emitter {
       return true
     }
   })()
+  private autoCopy = (() => {
+    try {
+      return localStorage.getItem(AUTO_COPY_KEY) === '1'
+    } catch {
+      return false
+    }
+  })()
+  /** newest received text waiting for this page to get focus (browsers only write the clipboard of a focused page) */
+  private copyPending: string | null = null
   private fingerprint: Fingerprint | null = null
 
   constructor(creds: Credentials) {
@@ -635,6 +670,8 @@ export class SessionController extends Emitter {
       this.restoredCount++
     }
     for (const r of restored.state?.receipts ?? []) this.addReceipt(r)
+    for (const id of restored.state?.pins ?? []) if (this.items.has(id)) this.pins.add(id)
+    this.expireSweep()
 
     const self = await this.handles!.room.getSelf()
     this.selfUserId = self.userId
@@ -905,6 +942,7 @@ export class SessionController extends Emitter {
     if (this.ticks % KEEPALIVE_TICKS === 0) void this.keepalive()
     if (this.ticks % (PING_INTERVAL_MS / TICK_MS) === 0) this.pingAll()
     this.watchdog()
+    this.expireSweep()
   }
 
   /**
@@ -1096,7 +1134,7 @@ export class SessionController extends Emitter {
     this.sendTo(peerId, { t: 'bg', hidden: document.visibilityState === 'hidden' })
     // the feed (including anything sent while alone) goes out in hello
     void this.handles?.ctl
-      .send(asCtl(this.helloMessage()), { target: peerId })
+      .send(asCtl(this.helloMessage(userId)), { target: peerId })
       .then(() => this.flushPendingSync())
       .catch(() => undefined)
     this.evictStaleTabs(peerId, userId)
@@ -1192,10 +1230,16 @@ export class SessionController extends Emitter {
     void this.handles?.ctl.send(asCtl(msg), target ? { target } : undefined).catch(() => undefined)
   }
 
-  private helloMessage(): CtlMessage {
+  /** Whether `userId` may receive this item: everyone, unless it was sent to chosen devices only. */
+  private visibleTo(meta: ItemMeta, userId: string | undefined): boolean {
+    return !meta.to || !userId || meta.from.userId === userId || meta.to.includes(userId)
+  }
+
+  private helloMessage(forUser?: string): CtlMessage {
     const items: ItemMeta[] = []
     const have: string[] = []
     for (const rec of this.items.values()) {
+      if (!this.visibleTo(rec.meta, forUser)) continue
       items.push(rec.meta)
       for (const f of rec.files) if (f.complete) have.push(f.key)
     }
@@ -1424,7 +1468,7 @@ export class SessionController extends Emitter {
       void this.cache?.putItem(rec.meta)
     }
     this.scheduleSave()
-    this.sendTo(null, this.helloMessage())
+    for (const [pid, p] of this.peers) this.sendTo(pid, this.helloMessage(p.userId))
     this.changed()
   }
 
@@ -1460,6 +1504,7 @@ export class SessionController extends Emitter {
         let added = 0
         for (const m of msg.items) {
           if (!this.isOurEpoch(m.epoch) || this.deleted.has(m.id) || this.items.has(m.id)) continue
+          if (!this.visibleTo(m, this.selfUserId ?? undefined) || expired(m)) continue
           this.insertRemote(this.restamp(m))
           added++
         }
@@ -1474,11 +1519,13 @@ export class SessionController extends Emitter {
         // any peer may add, but only as itself (userId is Trystero-authenticated)
         if (msg.item.from.userId !== userId) return
         if (!this.isOurEpoch(msg.item.epoch) || this.deleted.has(msg.item.id) || this.items.has(msg.item.id)) return
+        if (!this.visibleTo(msg.item, this.selfUserId ?? undefined) || expired(msg.item)) return
         const rec = this.insertRemote(this.restamp(msg.item))
         // the origin holds every file of a fresh item
         this.markHave(peerId, userId, rec.files.map((f) => f.key))
         if (userId !== this.selfUserId) {
           this.emitEvent({ type: 'item-received', title: itemTitle(msg.item), from: msg.item.from.label })
+          this.autoCopyItem(rec.meta)
         }
         this.autoFetchSweep()
         break
@@ -1625,6 +1672,8 @@ export class SessionController extends Emitter {
       zipping: null,
       version: 0,
       view: null,
+      paused: false,
+      speed: null,
       receipts: new Map(),
       files: meta.files.map((entry, idx) => {
         const src = sources?.[idx] ?? null
@@ -1671,6 +1720,7 @@ export class SessionController extends Emitter {
 
   private dropItem(rec: ItemRec): void {
     this.items.delete(rec.meta.id)
+    this.pins.delete(rec.meta.id)
     revokeObjectUrl(rec.meta.id, true)
     for (const f of rec.files) {
       f.blob = null
@@ -1695,8 +1745,46 @@ export class SessionController extends Emitter {
       files,
       totalSize: files.reduce((s, f) => s + f.size, 0),
       chunkSize: CHUNK_SIZE,
+      ...this.sendExtras(),
       ...extra,
     }
+  }
+
+  private sendExtras(): Partial<ItemMeta> {
+    const out: Partial<ItemMeta> = {}
+    const to = this.sendOptions.to?.filter((u) => u !== this.selfUserId)
+    if (to?.length) out.to = [...to, this.selfUserId ?? '']
+    if (this.sendOptions.ttlMs) out.expiresAt = Date.now() + this.sendOptions.ttlMs
+    return out
+  }
+
+  setSendOptions(opts: Partial<{ to: string[] | null; ttlMs: number | null }>): void {
+    this.sendOptions = { ...this.sendOptions, ...opts }
+    this.changed()
+  }
+
+  /** Pin or unpin an item on this device (kept in the encrypted cache, never sent). */
+  togglePin(id: string): void {
+    const rec = this.items.get(id)
+    if (!rec) return
+    if (this.pins.has(id)) this.pins.delete(id)
+    else this.pins.add(id)
+    this.scheduleSave()
+    this.touch(rec) // views are cached per item version: bump it so the card and feed see the pin
+    this.changed()
+  }
+
+  /** Drops every item whose time is up, on this device (each device runs the same clock check). */
+  private expireSweep(): void {
+    const now = Date.now()
+    let any = false
+    for (const rec of [...this.items.values()]) {
+      if (rec.meta.expiresAt && rec.meta.expiresAt <= now) {
+        this.applyDelete(rec.meta.id)
+        any = true
+      }
+    }
+    if (any) this.scheduleSave()
   }
 
   private publishLocal(meta: ItemMeta, sources: Blob[]): void {
@@ -1706,7 +1794,9 @@ export class SessionController extends Emitter {
     void this.cache?.putItem(meta)
     // alone for a moment (the others are reconnecting): kept here and sent in hello on their return
     if (this.peers.size === 0 && this.hadPeers) this.pendingSync.add(meta.id)
-    this.sendTo(null, { t: 'add', item: meta })
+    if (meta.to) {
+      for (const [pid, p] of this.peers) if (this.visibleTo(meta, p.userId)) this.sendTo(pid, { t: 'add', item: meta })
+    } else this.sendTo(null, { t: 'add', item: meta })
     void this.persistLocalSources(rec)
     this.changed()
   }
@@ -1724,10 +1814,11 @@ export class SessionController extends Emitter {
   }
 
   sendFiles(files: File[]): void {
+    const group = files.length > 1 ? randomId(8) : undefined
     for (const f of files) {
       const entry: FileEntry = { path: f.name, name: f.name, size: f.size, type: f.type || 'application/octet-stream', chunks: chunkCount(f.size) }
       const kind: ItemKind = isImageType(entry.type) ? 'image' : 'file'
-      this.publishLocal(this.newMeta(kind, [entry]), [f])
+      this.publishLocal(this.newMeta(kind, [entry], group ? { group } : {}), [f])
     }
   }
 
@@ -1776,6 +1867,7 @@ export class SessionController extends Emitter {
       if (!(auto || rec.wanted)) continue
       if (rec.files.every((f) => f.complete || isLiveSize(f.entry.size))) continue
       if (rec.files.some((f) => f.error) && !rec.wanted) continue
+      if (rec.paused) continue
       void this.fetchItem(rec.meta.id, false)
     }
   }
@@ -1786,10 +1878,14 @@ export class SessionController extends Emitter {
     if (!rec) return
     if (userInitiated) {
       rec.wanted = true
+      rec.paused = false
       for (const f of rec.files) f.error = null
     }
+    if (rec.paused) return
+    const started = performance.now()
+    const before = rec.files.reduce((n, f) => n + (f.complete ? f.entry.size : f.got.size * f.chunkSize), 0)
     for (const f of rec.files) {
-      if (!this.items.has(id)) return
+      if (!this.items.has(id) || rec.paused) return
       if (!f.complete && isLiveSize(f.entry.size)) continue // streamed on Save, never pulled into memory
       try {
         await this.fetchFile(f)
@@ -1797,6 +1893,33 @@ export class SessionController extends Emitter {
         /* error recorded on the FileRec */
       }
     }
+    // speed report: only for a download that actually moved bytes and finished here
+    if (rec.files.every((f) => f.complete) && rec.meta.from.userId !== this.selfUserId) {
+      const bytes = rec.meta.totalSize - Math.min(rec.meta.totalSize, before)
+      if (bytes > 0) {
+        const origin = [...this.peers.values()].find((p) => p.userId === rec.meta.from.userId)
+        rec.speed = { bytes, ms: Math.max(1, Math.round(performance.now() - started)), path: origin?.path ?? null }
+        this.touch(rec)
+        this.changed()
+      }
+    }
+  }
+
+  /** Stops pulling an item's files; the chunks already here stay, and Resume picks up from there. */
+  pauseItem(id: string): void {
+    const rec = this.items.get(id)
+    if (!rec || rec.files.every((f) => f.complete)) return
+    rec.paused = true
+    rec.wanted = false
+    this.touch(rec)
+    this.changed()
+  }
+
+  resumeItem(id: string): void {
+    const rec = this.items.get(id)
+    if (!rec) return
+    rec.paused = false
+    void this.fetchItem(id)
   }
 
   private fetchFile(f: FileRec): Promise<void> {
@@ -1823,7 +1946,7 @@ export class SessionController extends Emitter {
     }
     const p = run()
       .catch((e: unknown) => {
-        if (this.items.has(f.itemId) && !this.disposed) {
+        if (this.items.has(f.itemId) && !this.disposed && !this.items.get(f.itemId)?.paused) {
           f.error = e instanceof Error ? e.message : 'Transfer failed'
         }
         throw e
@@ -1926,6 +2049,7 @@ export class SessionController extends Emitter {
   }
 
   private async pullChunk(f: FileRec, i: number): Promise<void> {
+    if (this.items.get(f.itemId)?.paused) throw new Error('paused')
     const buf = await this.requestChunk(f, i, this.abort.signal)
     if (!this.items.has(f.itemId)) throw new Error('cancelled')
     this.storeChunk(f, i, buf)
@@ -2009,6 +2133,7 @@ export class SessionController extends Emitter {
       from,
       async (i, buf) => {
         if (!this.items.has(f.itemId)) throw new Error('cancelled')
+        if (this.items.get(f.itemId)?.paused) throw new Error('paused')
         pos = Math.max(pos, i + 1)
         this.storeChunk(f, i, buf.buffer)
       },
@@ -2360,6 +2485,39 @@ export class SessionController extends Emitter {
 
   /* ---------------------------- device ---------------------------- */
 
+  /** Received text is copied to this device's clipboard on arrival (or when the page next gets focus). */
+  setAutoCopy(on: boolean): void {
+    this.autoCopy = on
+    try {
+      localStorage.setItem(AUTO_COPY_KEY, on ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+    if (!on) this.copyPending = null
+    this.changed()
+  }
+
+  private autoCopyItem(meta: ItemMeta): void {
+    if (!this.autoCopy || meta.kind !== 'text' || !meta.text) return
+    this.copyPending = meta.id
+    if (document.hasFocus()) void this.flushAutoCopy()
+    else window.addEventListener('focus', this.flushAutoCopy, { once: true })
+  }
+
+  private flushAutoCopy = async (): Promise<void> => {
+    const id = this.copyPending
+    this.copyPending = null
+    const rec = id ? this.items.get(id) : null
+    if (!rec?.meta.text || this.disposed) return
+    try {
+      await writeClipText(rec.meta.text)
+      this.markReceipt(rec.meta.id, 'copied')
+      this.emitEvent({ type: 'auto-copied', title: itemTitle(rec.meta) })
+    } catch {
+      /* clipboard refused (no focus or permission): the card's Copy still works */
+    }
+  }
+
   /** Off = strict manual pull: nothing is fetched until the user taps Fetch or Save. */
   setAutoPreload(on: boolean): void {
     this.autoPreload = on
@@ -2565,6 +2723,7 @@ export class SessionController extends Emitter {
       deleted: [...this.deleted].slice(-5000),
       aliases: [...this.aliases].slice(-16),
       receipts: this.allReceipts(),
+      pins: [...this.pins],
       host: this.host,
       hostAt: this.hostAt,
       endHash: this.endHash,
@@ -2705,6 +2864,7 @@ export class SessionController extends Emitter {
       isHost: this.amHost,
       restoredCount: this.restoredCount,
       autoPreload: this.autoPreload,
+      autoCopy: this.autoCopy,
       fingerprint: this.fingerprint,
     }
     return this.snap
@@ -2773,6 +2933,10 @@ export class SessionController extends Emitter {
       fromLabel: rec.meta.from.userId === selfId ? 'You' : (labelOf(rec.meta.from.userId) ?? rec.meta.from.label),
       fromColor: deviceColor(rec.meta.from.userId),
       pendingSync: this.pendingSync.has(rec.meta.id),
+      pinned: this.pins.has(rec.meta.id),
+      paused: rec.paused,
+      speed: rec.speed,
+      toLabels: rec.meta.to ? rec.meta.to.filter((u) => u !== rec.meta.from.userId).map((u) => (u === selfId ? 'You' : (labelOf(u) ?? 'Device'))) : null,
       receipts: [...rec.receipts.values()]
         .sort((a, b) => b.at - a.at)
         .map((r) => ({
@@ -2786,6 +2950,8 @@ export class SessionController extends Emitter {
     }
   }
 }
+
+const expired = (m: ItemMeta): boolean => !!m.expiresAt && m.expiresAt <= Date.now()
 
 const DEVICE_COLORS = ['#2878F0', '#16B879', '#875BFF', '#F08A24', '#E0457B', '#0E9FB8', '#C9A227', '#5B6B8C']
 

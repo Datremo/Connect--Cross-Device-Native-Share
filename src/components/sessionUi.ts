@@ -3,6 +3,8 @@ import { createContext, useContext } from 'react'
 export interface PreviewTarget {
   itemId: string
   idx: number
+  /** photos sent together (item ids, in card order): the preview pages through all of them */
+  album?: string[]
 }
 
 /** UI-only actions shared across the session screen (no session state here). */

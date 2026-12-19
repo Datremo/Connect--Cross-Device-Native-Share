@@ -39,6 +39,23 @@ export default defineConfig(({ mode }) => {
             files: [{ name: 'files', accept: ['*/*', 'image/*', 'video/*', 'audio/*', 'text/*', 'application/*'] }],
           },
         },
+        // Windows / ChromeOS: "Open with → Connect" on files in the file manager (installed app only);
+        // the files arrive through window.launchQueue and land in the same "send these?" flow as a share
+        file_handlers: [
+          {
+            action: '/',
+            accept: {
+              'image/*': ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic', '.bmp', '.svg'],
+              'video/*': ['.mp4', '.mov', '.webm', '.mkv'],
+              'audio/*': ['.mp3', '.wav', '.m4a', '.ogg', '.flac'],
+              'application/pdf': ['.pdf'],
+              'application/zip': ['.zip', '.7z', '.rar'],
+              'text/plain': ['.txt', '.md', '.csv', '.log', '.json'],
+              'application/octet-stream': ['.apk', '.exe', '.msi', '.docx', '.xlsx', '.pptx'],
+            },
+          },
+        ],
+        launch_handler: { client_mode: 'focus-existing' },
         icons: [
           { src: 'pwa-192.png', sizes: '192x192', type: 'image/png' },
           { src: 'pwa-512.png', sizes: '512x512', type: 'image/png' },

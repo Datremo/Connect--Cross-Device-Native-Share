@@ -40,6 +40,9 @@ import {
  * in what it sends and receives.
  */
 
+/** hidden longer than this → treat the relay socket as dead on return */
+const LONG_SLEEP_MS = 15_000
+
 export type LinkPath = 'direct' | 'edge'
 export type TransportMode = 'smart' | 'direct'
 
@@ -204,6 +207,7 @@ export class HybridRoom {
     }
     addEventListener('online', this.onNetwork)
     document.addEventListener('visibilitychange', this.onVisible)
+    document.addEventListener('resume', this.onResume)
   }
 
   /* ------------------------------------------------------------ trystero (direct path) */
@@ -376,9 +380,28 @@ export class HybridRoom {
     this.tryUpgrade()
   }
 
+  private hiddenAt = 0
+
   private onVisible = () => {
-    if (document.visibilityState !== 'visible') return
-    this.edgeClient?.probe()
+    if (document.visibilityState !== 'visible') {
+      this.hiddenAt = Date.now()
+      return
+    }
+    this.wake(this.hiddenAt > 0 && Date.now() - this.hiddenAt > LONG_SLEEP_MS)
+  }
+
+  /** The OS froze this page (Android, laptop sleep) and let it run again. */
+  private onResume = () => this.wake(true)
+
+  /**
+   * Back in front: after a long sleep the relay socket is almost surely dead even if it
+   * still says OPEN, so open a fresh one at once (messages flow in well under a second)
+   * instead of waiting for a ping to time out; the direct link is redialled alongside.
+   */
+  private wake(longSleep: boolean): void {
+    this.hiddenAt = 0
+    if (longSleep) this.edgeClient?.reconnectNow()
+    else this.edgeClient?.probe()
     this.tryUpgrade()
   }
 
@@ -631,6 +654,7 @@ export class HybridRoom {
     this.left = true
     removeEventListener('online', this.onNetwork)
     document.removeEventListener('visibilitychange', this.onVisible)
+    document.removeEventListener('resume', this.onResume)
     for (const p of this.peers.values()) for (const t of p.timers) clearTimeout(t)
     for (const w of this.pending.values()) w.reject(new Error('left'))
     this.pending.clear()
