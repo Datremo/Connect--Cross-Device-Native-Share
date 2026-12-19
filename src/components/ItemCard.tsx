@@ -219,10 +219,11 @@ function Direction({ item, small = false }: { item: ItemView; small?: boolean })
   if (item.fromSelf && item.pendingSync)
     return (
       <span
-        className={cn('inline-flex shrink-0 items-center rounded-full bg-[#FFF5E3] font-semibold text-[#9A5B00]', size)}
+        className={cn('inline-flex shrink-0 items-center rounded-full bg-[#FFF5E3] font-semibold whitespace-nowrap text-[#9A5B00]', size)}
         title="Kept on this device and sent as soon as the other devices reconnect"
+        aria-label="Syncing once the other devices reconnect"
       >
-        <CloudUpload size={small ? 13 : 14} aria-hidden className="motion-safe:animate-pulse" /> {small ? 'Syncing…' : 'Syncing once reconnected…'}
+        <CloudUpload size={small ? 13 : 14} aria-hidden className="motion-safe:animate-pulse" /> Syncing…
       </span>
     )
   if (item.fromSelf)
@@ -304,15 +305,28 @@ function Actions({ children, id }: { children?: ReactNode; id: string }) {
 /* ------------------------------ text: tap anywhere to copy ------------------------------ */
 
 /**
- * Click on a text card's text opens the full-text reader, unless the click ended a drag
- * selection (so words can still be highlighted right on the card) or hit a control.
+ * One click on a text card's text opens the full-text reader. It stays closed only when the
+ * click ended a real drag that selected text inside this card (so words can still be
+ * highlighted right on the card), or hit a control. A pointer jiggle that selects a letter,
+ * or a selection left somewhere else on the page, no longer swallows the click.
  */
-function useOpenReader(itemId: string): (e: React.MouseEvent) => void {
+function useOpenReader(itemId: string) {
   const ui = useSessionUi()
-  return (e) => {
-    if (window.getSelection()?.toString()) return
-    if ((e.target as HTMLElement).closest('a,button,input,textarea,[role="menu"]')) return
-    ui.openText(itemId)
+  const down = useRef<{ x: number; y: number } | null>(null)
+  return {
+    onPointerDown: (e: React.PointerEvent) => {
+      down.current = { x: e.clientX, y: e.clientY }
+    },
+    onClick: (e: React.MouseEvent<HTMLElement>) => {
+      if ((e.target as HTMLElement).closest('a,button,input,textarea,[role="menu"]')) return
+      const start = down.current
+      down.current = null
+      const dragged = !!start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8
+      const sel = window.getSelection()
+      const selectedHere = !!sel && !sel.isCollapsed && sel.toString().trim() !== '' && e.currentTarget.contains(sel.anchorNode)
+      if (dragged && selectedHere) return
+      ui.openText(itemId)
+    },
   }
 }
 
@@ -347,8 +361,12 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
         {href ? <Globe size={24} strokeWidth={1.8} /> : fmt === 'code' ? <Code2 size={24} strokeWidth={1.8} /> : <MessageSquareText size={24} strokeWidth={1.8} />}
       </Tile>
       <div className="flex min-w-0 flex-1 flex-col gap-3">
-        <div className="flex items-start gap-3">
-          <div className={cn('min-w-0 flex-1', !href && 'relative z-10 cursor-pointer select-text')} onClick={href ? undefined : openReader}>
+        <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+          <div
+            className={cn('min-w-0 flex-1 basis-[10rem]', !href && 'relative z-10 cursor-pointer select-text')}
+            onPointerDown={href ? undefined : openReader.onPointerDown}
+            onClick={href ? undefined : openReader.onClick}
+          >
             {href ? (
               <>
                 <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#56627E]" translate="no">
@@ -379,7 +397,9 @@ function TextBody({ item, onCopied }: { item: ItemView; onCopied: () => void }) 
               </p>
             )}
           </div>
-          <Direction item={item} />
+          <div className="ml-auto shrink-0">
+            <Direction item={item} />
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -1056,7 +1076,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
         {fmt === 'code' ? (
           <pre
             translate="no"
-            onClick={openReader}
+            {...openReader}
             className={cn(
               'relative z-10 cursor-pointer rounded-[14px] bg-[#F5F7FC] px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] break-words whitespace-pre-wrap text-[#111A35] select-text ring-1 ring-[#E6ECF8]',
               long && 'max-h-40 overflow-hidden [mask-image:linear-gradient(to_bottom,black_65%,transparent)]',
@@ -1066,7 +1086,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
           </pre>
         ) : (
           <p
-            onClick={openReader}
+            {...openReader}
             className={cn(
               'relative z-10 cursor-pointer px-0.5 break-words whitespace-pre-wrap select-text [overflow-wrap:anywhere]',
               brief ? 'text-[16px] leading-snug font-semibold tracking-[-0.01em]' : 'text-[14.5px] leading-[1.55] font-medium text-[#1E2944]',
