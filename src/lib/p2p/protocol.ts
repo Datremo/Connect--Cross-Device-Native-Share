@@ -38,6 +38,8 @@ export type CtlMessage =
       hostAt: number
       /** SHA-256 (hex) of the host's end secret; null until the host announced one */
       endHash: string | null
+      /** when the sender's app version was built (0: unknown); an older device checks for an update */
+      build: number
     }
   | { t: 'add'; item: ItemMeta }
   | { t: 'del'; id: string }
@@ -50,6 +52,8 @@ export type CtlMessage =
   | { t: 'rekey'; room: string; key: string }
   /** host only, to the removed device: wipe this session and leave */
   | { t: 'kick' }
+  /** from an end listener, to a device whose `hello` it doesn't know: the session here was ended, and I am not one of its devices */
+  | { t: 'gone' }
   /** this device copied / saved an item; the device is the Trystero-authenticated sender */
   | { t: 'receipt'; itemId: string; action: ReceiptAction; at: number; name: string }
   /**
@@ -65,7 +69,9 @@ export type CtlMessage =
   | { t: 'bg'; hidden: boolean }
 
 const isAction = (v: unknown): v is ReceiptAction => v === 'copied' || v === 'saved'
-const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+/** beyond this `new Date()` is invalid, and formatting it throws */
+const MAX_TIME = 8.64e15
+const isTime = (v: unknown): v is number => typeof v === 'number' && v > 0 && v <= MAX_TIME
 const shortStr = (v: unknown, max: number): v is string => typeof v === 'string' && v.length > 0 && v.length <= max
 
 export function isReceipt(v: unknown): v is Receipt {
@@ -104,7 +110,7 @@ export function parseCtl(v: unknown): CtlMessage | null {
       if (!(m.epoch === null || (typeof m.epoch === 'string' && m.epoch.length <= 64))) return null
       if (!Array.isArray(m.items) || m.items.length > 5000) return null
       if (!strArr(m.deleted, 20_000) || !strArr(m.have, 200_000)) return null
-      const since = typeof m.since === 'number' && Number.isFinite(m.since) && m.since >= 0 ? m.since : 0
+      const since = isTime(m.since) ? m.since : 0
       const ended = strArr(m.ended, 64, 64) ? m.ended : []
       const items = (m.items as unknown[]).filter(isValidItemMeta)
       // older builds send no receipts
@@ -113,7 +119,8 @@ export function parseCtl(v: unknown): CtlMessage | null {
       const host = shortStr(m.host, 256) ? m.host : null
       const hostAt = host && Number.isSafeInteger(m.hostAt) && (m.hostAt as number) > 0 ? (m.hostAt as number) : 0
       const endHash = typeof m.endHash === 'string' && /^[0-9a-f]{64}$/.test(m.endHash) ? m.endHash : null
-      return { t: 'hello', epoch: m.epoch as string | null, since, items, deleted: m.deleted, have: m.have, ended, receipts, host, hostAt, endHash }
+      const build = Number.isSafeInteger(m.build) && (m.build as number) > 0 ? (m.build as number) : 0
+      return { t: 'hello', epoch: m.epoch as string | null, since, items, deleted: m.deleted, have: m.have, ended, receipts, host, hostAt, endHash, build }
     }
     case 'add':
       return isValidItemMeta(m.item) ? { t: 'add', item: m.item } : null
@@ -132,6 +139,8 @@ export function parseCtl(v: unknown): CtlMessage | null {
       return shortStr(m.room, 64) && shortStr(m.key, 64) ? { t: 'rekey', room: m.room, key: m.key } : null
     case 'kick':
       return { t: 'kick' }
+    case 'gone':
+      return { t: 'gone' }
     case 'receipt':
       return shortStr(m.itemId, 64) && isAction(m.action) && isTime(m.at) && shortStr(m.name, 48)
         ? { t: 'receipt', itemId: m.itemId, action: m.action, at: m.at, name: m.name }

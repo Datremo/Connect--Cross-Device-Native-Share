@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'motion/react'
 import { ChevronDown, Hourglass, Monitor, Users, ArrowUp, Camera, ClipboardPaste, FilePlus2, FolderPlus, Images, Loader2, Sparkles, Zap, type LucideIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { useController, useSession } from '../lib/session/store'
-import { canReadClipboard, clipFingerprint, isAppClipboard, lastSeenClipboard, readClipboard, setLastSeenClipboard } from '../lib/transfers/clipboard'
+import { canReadClipboard, clipFingerprint, isAppClipboard, lastSeenClipboard, noteClipboard, readClipboard, setLastSeenClipboard } from '../lib/transfers/clipboard'
 import { fromDirectoryInput, supportsDirectoryPicker } from '../lib/transfers/ingest'
 import { useDispatchIngest } from './dispatch'
 import { canScreenshot, captureScreenshot } from '../lib/transfers/screenshot'
@@ -17,6 +17,7 @@ const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(naviga
 const MOD = isMac ? '⌘' : 'Ctrl'
 
 export function Composer() {
+  const c = useController()
   const s = useSession()
   const mobile = useIsMobile()
   const dispatch = useDispatchIngest()
@@ -51,7 +52,8 @@ export function Composer() {
   const [launches, setLaunches] = useState(0)
   const [auto, setAuto] = useState(() => {
     try {
-      return localStorage.getItem(AUTO_KEY) === '1'
+      // a session opened from a link never gets this clipboard until it is turned on in it
+      return c.allowsAuto && localStorage.getItem(AUTO_KEY) === '1'
     } catch {
       return false
     }
@@ -111,12 +113,12 @@ export function Composer() {
     setReading(true)
     try {
       const r = await readClipboard()
-      if (!r.files.length && !r.text?.trim()) {
+      if (!r.files.length && !r.text?.trim() && !r.photos?.length) {
         toast('Your clipboard is empty')
         return
       }
-      setLastSeenClipboard(await clipFingerprint(r).catch(() => null))
-      dispatch({ text: r.text, files: r.files, folders: [] })
+      noteClipboard(r)
+      dispatch({ text: r.text, files: r.files, photos: r.photos, folders: [] })
       haptic()
     } catch (e) {
       const denied = e instanceof DOMException && e.name === 'NotAllowedError'
@@ -148,7 +150,7 @@ export function Composer() {
         const fp = await clipFingerprint(r)
         if (!alive || !fp || fp === lastSeenClipboard() || isAppClipboard(fp)) return
         setLastSeenClipboard(fp)
-        dispatch({ text: r.text, files: r.files, folders: [] }, { quiet: true })
+        dispatch({ text: r.text, files: r.files, photos: r.photos, folders: [] }, { quiet: true })
       } catch {
         /* no permission or empty: nothing to send */
       } finally {
@@ -174,6 +176,7 @@ export function Composer() {
       }
     }
     setAuto(next)
+    if (next) c.allowAuto()
     try {
       localStorage.setItem(AUTO_KEY, next ? '1' : '0')
     } catch {

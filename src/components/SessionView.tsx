@@ -4,6 +4,7 @@ import { AlertTriangle, FolderInput, HardDriveDownload, RotateCw, ShieldCheck, U
 import { toast } from 'sonner'
 import type { SessionController } from '../lib/session/controller'
 import { SessionContext, useController, useSession } from '../lib/session/store'
+import { noteClipboard } from '../lib/transfers/clipboard'
 import { fromClipboardEvent, isEmptyIngest, snapshotDrop } from '../lib/transfers/ingest'
 import { sharedCount, type SharedPayload } from '../lib/transfers/shareTarget'
 import { TopBar } from './TopBar'
@@ -12,6 +13,7 @@ import { Feed } from './Feed'
 import { Button } from './ui/button'
 import { ConsequenceList } from './kit'
 import { useDispatchIngest } from './dispatch'
+import { JoinGate } from './JoinGate'
 import { SessionUiContext, type PreviewTarget, type SessionUi } from './sessionUi'
 import { useSessions } from './sessions'
 import { useBackGuard } from './backStack'
@@ -133,18 +135,28 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
   )
 
   const lockedToast = useCallback(
-    () => toast.error(s.status === 'ended' ? 'This session has ended.' : 'Still starting up. Try again in a moment.'),
-    [s.status],
+    () =>
+      toast.error(
+        s.status === 'ended'
+          ? 'This session has ended.'
+          : s.joining
+            ? 'Not connected to this session yet. Nothing was sent.'
+            : 'Still starting up. Try again in a moment.',
+        { id: 'locked' },
+      ),
+    [s.status, s.joining],
   )
 
   // Ctrl/⌘+V anywhere (outside text fields) sends the clipboard.
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const ing = fromClipboardEvent(e)
-      if (isEditable(e.target) && !ing.files.length) return // normal text paste into a field
+      // normal text paste into a field; photos only make sense in the composer
+      if (isEditable(e.target) && ((!ing.files.length && !ing.photos?.length) || (e.target as HTMLElement).id !== 'composer')) return
       if (isEmptyIngest(ing)) return
       e.preventDefault()
       if (!canSend) return lockedToast()
+      noteClipboard(ing)
       dispatch(ing)
     }
     window.addEventListener('paste', onPaste)
@@ -192,6 +204,15 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
         .then((ing) => !isEmptyIngest(ing) && dispatch(ing))
         .catch(() => toast.error('Couldn’t read the dropped items. Try the Files button.'))
     }
+    // the pointer never moves during a drag: if it does, any drag is over (dragend is lost when
+    // the dragged card re-renders, and a drop outside the window leaves the overlay up)
+    const idle = () => {
+      if (!internal && !dragDepth.current) return
+      internal = false
+      dragDepth.current = 0
+      setDragging(false)
+    }
+    window.addEventListener('pointermove', idle, { passive: true })
     window.addEventListener('dragstart', start)
     window.addEventListener('dragend', end)
     window.addEventListener('dragenter', enter)
@@ -199,6 +220,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
     window.addEventListener('dragleave', leave)
     window.addEventListener('drop', drop)
     return () => {
+      window.removeEventListener('pointermove', idle)
       window.removeEventListener('dragstart', start)
       window.removeEventListener('dragend', end)
       window.removeEventListener('dragenter', enter)
@@ -224,14 +246,14 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
   }, [])
 
   // Leave (rejoin any time) goes straight back to the lobby; the wipes show what happened
-  if (s.status === 'ended') return s.endedBy === 'paused' ? <ExitNow onExit={onExit} /> : <EndedScreen by={s.endedBy} removed={s.removed} onExit={onExit} />
+  if (s.status === 'ended') return s.endedBy === 'gave-up' ? <ExitNow onExit={onExit} silent /> : s.endedBy === 'paused' ? <ExitNow onExit={onExit} /> : <EndedScreen by={s.endedBy} removed={s.removed} onExit={onExit} />
 
   return (
     <SessionUiContext.Provider value={ui}>
       <div className="relative min-h-dvh text-[#111A35]">
         {/* the landing page's pale blue / lavender backdrop, held still behind the workspace */}
         <div className="pointer-events-none fixed inset-0 overflow-hidden bg-[#F7F9FF]" aria-hidden>
-          <img src="/assets/hero-background.png" alt="" decoding="async" className="bg-drift size-full object-cover opacity-60" />
+          <img src="/assets/hero-background.webp" alt="" decoding="async" className="bg-drift size-full object-cover opacity-60" />
           <div className="absolute inset-0 bg-[radial-gradient(80%_60%_at_50%_10%,rgb(255_255_255/0.7),transparent_75%)]" />
         </div>
         <div ref={live} className="sr-only" aria-live="polite" />
@@ -239,7 +261,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
 
         <main className="relative w-full px-3 pt-4 pb-[calc(env(safe-area-inset-bottom)+2rem)] sm:px-4 md:px-6 md:pt-8 md:pb-16 lg:px-10 2xl:px-14">
           <AnimatePresence initial={false}>
-            {s.issue && (
+            {s.issue && !s.joining && (
               <motion.div
                 initial={{ opacity: 0, y: -6 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -268,8 +290,14 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
             )}
           </AnimatePresence>
 
-          <Composer />
-          <Feed />
+          {s.joining ? (
+            <JoinGate joining={s.joining} />
+          ) : (
+            <>
+              <Composer />
+              <Feed />
+            </>
+          )}
         </main>
 
         <AnimatePresence>
@@ -318,7 +346,7 @@ function EndedScreen({ by, removed, onExit }: { by: string | null; removed: bool
   return (
     <div className="relative grid min-h-dvh place-items-center px-4 text-[#111A35]">
       <div className="pointer-events-none fixed inset-0 overflow-hidden bg-[#F7F9FF]" aria-hidden>
-        <img src="/assets/hero-background.png" alt="" decoding="async" className="bg-drift size-full object-cover opacity-70" />
+        <img src="/assets/hero-background.webp" alt="" decoding="async" className="bg-drift size-full object-cover opacity-70" />
         <div className="absolute inset-0 bg-[radial-gradient(70%_55%_at_50%_35%,rgb(255_255_255/0.8),transparent_75%)]" />
       </div>
       <motion.div
@@ -346,7 +374,7 @@ function EndedScreen({ by, removed, onExit }: { by: string | null; removed: bool
           <ConsequenceList tone="live" items={['Peer connections closed', 'Memory and previews released', 'Encrypted local copy deleted', 'Codes cleared from this tab']} />
         </div>
         <Button size="lg" className="mt-7 h-[54px] w-full rounded-[16px] text-[16px] font-semibold" onClick={onExit}>
-          <img src="/assets/connect-logo.png" alt="" width={22} height={22} className="size-[22px] rounded-[6px]" /> {others ? 'Back to your other sessions' : 'Start or join a session'}
+          <img src="/assets/connect-logo.webp" alt="" width={22} height={22} className="size-[22px] rounded-[6px]" /> {others ? 'Back to your other sessions' : 'Start or join a session'}
         </Button>
       </motion.div>
     </div>
@@ -354,10 +382,11 @@ function EndedScreen({ by, removed, onExit }: { by: string | null; removed: bool
 }
 
 /** Leave: back to the lobby right away (nothing was wiped, so there is nothing to report). */
-function ExitNow({ onExit }: { onExit: () => void }) {
+function ExitNow({ onExit, silent = false }: { onExit: () => void; silent?: boolean }) {
   useEffect(() => {
     onExit()
+    if (silent) return
     toast('You left the session', { id: 'left-session', description: 'Join again with the same codes to pick up where you left off.' })
-  }, [onExit])
+  }, [onExit, silent])
   return <div className="min-h-dvh bg-canvas" />
 }

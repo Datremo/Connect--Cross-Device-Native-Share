@@ -267,8 +267,8 @@
   .landing-sheen {
     background: linear-gradient(105deg, transparent 35%, rgb(255 255 255 / 0.9) 50%, transparent 65%) no-repeat;
     background-size: 250% 100%;
-    -webkit-mask: url('/assets/hero-devices.png') center / 100% 100% no-repeat;
-    mask: url('/assets/hero-devices.png') center / 100% 100% no-repeat;
+    -webkit-mask: url('/assets/hero-devices.webp') center / 100% 100% no-repeat;
+    mask: url('/assets/hero-devices.webp') center / 100% 100% no-repeat;
     animation: landing-sheen 7s ease-in-out infinite;
   }
   @keyframes landing-sheen {

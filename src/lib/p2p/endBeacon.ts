@@ -72,7 +72,8 @@ export function startEndBeacon(room: string, passcode: string, epochs: string[],
   watchRoom(room, passcode, {
     identity: 'none',
     ms: BEACON_MS,
-    answer: (hello) => (hello.epoch && ended.has(hello.epoch) ? [{ t: 'end', epoch: hello.epoch, ...(proof ? { proof } : {}) }] : []),
+    // anyone else (joining with old codes, or reusing them) learns that this is no device of a live session
+    answer: (hello) => [hello.epoch && ended.has(hello.epoch) ? { t: 'end', epoch: hello.epoch, ...(proof ? { proof } : {}) } : { t: 'gone' }],
   })
 }
 
@@ -103,6 +104,7 @@ export function startOldRoomGuard(
     host: session.host,
     hostAt: session.hostAt,
     endHash: session.endHash,
+    build: 0,
   }
   watchRoom(room, passcode, {
     identity: 'local',

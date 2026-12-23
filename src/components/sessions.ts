@@ -25,7 +25,7 @@ export interface Sessions {
   /** opens the "+ Session" sheet */
   openAdd: () => void
   /** starts (or, if already open, switches to) a session and puts it on screen */
-  open: (creds: Credentials, discardMismatch?: boolean) => Promise<OpenResult>
+  open: (creds: Credentials, opts?: { discardMismatch?: boolean; join?: boolean }) => Promise<OpenResult>
 }
 
 export const SessionsContext = createContext<Sessions | null>(null)

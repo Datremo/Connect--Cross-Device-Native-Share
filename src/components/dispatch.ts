@@ -1,7 +1,8 @@
 import { useCallback } from 'react'
 import { toast } from 'sonner'
 import { useController } from '../lib/session/store'
-import { isEmptyIngest, type Ingested } from '../lib/transfers/ingest'
+import { parseJoinInput } from '../lib/p2p/credentials'
+import { isEmptyIngest, resolvePhotos, type Ingested } from '../lib/transfers/ingest'
 
 /** Asks the card for `itemId` to flash and scroll into view (ItemCard listens). */
 export const PULSE_EVENT = 'connect:pulse'
@@ -21,8 +22,27 @@ export interface DispatchOptions {
 export function useDispatchIngest(): (ing: Ingested, opts?: DispatchOptions) => void {
   const c = useController()
   return useCallback(
-    (ing: Ingested, opts: DispatchOptions = {}) => {
+    function send(ing: Ingested, opts: DispatchOptions = {}): void {
       if (isEmptyIngest(ing)) return
+      if (ing.photos?.length) {
+        // photos inside copied web content: fetch them, then send everything in one go
+        const slow = setTimeout(() => toast.loading('Getting the photos…', { id: 'photos' }), 400)
+        void resolvePhotos(ing).then((r) => {
+          clearTimeout(slow)
+          toast.dismiss('photos')
+          if (r.blocked && !opts.quiet) {
+            toast(r.blocked === 1 ? 'That site blocks copying its photo' : `That site blocks copying ${r.blocked} photos`, {
+              id: 'photos-blocked',
+              duration: 7000,
+              description: 'Sent the link instead. To send the photo itself, right-click it and choose Copy image.',
+            })
+          }
+          send({ files: r.files, folders: r.folders, text: r.text }, opts)
+        })
+        return
+      }
+      // never auto-send a Connect join link: it holds another session's codes
+      if (opts.quiet && ing.text && parseJoinInput(ing.text)) return
       try {
         if (ing.text?.trim()) {
           const dup = c.findText(ing.text, !opts.quiet)

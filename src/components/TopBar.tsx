@@ -453,7 +453,7 @@ function SessionPill({ tab, active, onSwitch, onRename }: { tab: SessionTab; act
 }
 
 function Logo({ className }: { className?: string }) {
-  return <img src="/assets/connect-logo.png" alt="" width={36} height={36} decoding="async" className={cn('shrink-0 drop-shadow-[0_4px_10px_rgb(40_120_240/0.28)]', className)} />
+  return <img src="/assets/connect-logo.webp" alt="" width={36} height={36} decoding="async" className={cn('shrink-0 drop-shadow-[0_4px_10px_rgb(40_120_240/0.28)]', className)} />
 }
 
 /* ------------------------------------------------------------------ mobile menu drawer */

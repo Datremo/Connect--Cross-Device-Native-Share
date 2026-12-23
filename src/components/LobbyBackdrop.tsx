@@ -15,7 +15,7 @@ export function LobbyBackdrop() {
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden bg-[#F7F9FF]" aria-hidden>
       <img
-        src="/assets/hero-background.png"
+        src="/assets/hero-background.webp"
         alt=""
         decoding="async"
         className="bg-drift absolute inset-0 size-full object-cover object-[center_bottom]"
@@ -41,14 +41,14 @@ export function HeroArt({ className }: { className?: string }) {
     <div className={cn('relative', className)}>
       {/* two copies of the wave artwork drifting against each other read as moving water */}
       <img
-        src="/assets/hero-waves.png"
+        src="/assets/hero-waves.webp"
         alt=""
         aria-hidden
         decoding="async"
         className="landing-wave pointer-events-none absolute top-[24%] left-[-22%] w-[144%] max-w-none opacity-40 [mask-image:linear-gradient(90deg,transparent,#000_20%,#000_80%,transparent)]"
       />
       <img
-        src="/assets/hero-waves.png"
+        src="/assets/hero-waves.webp"
         alt=""
         aria-hidden
         decoding="async"
@@ -56,7 +56,7 @@ export function HeroArt({ className }: { className?: string }) {
       />
       <div className="landing-float relative">
         <img
-          src="/assets/hero-devices.png"
+          src="/assets/hero-devices.webp"
           alt=""
           aria-hidden
           width={1774}

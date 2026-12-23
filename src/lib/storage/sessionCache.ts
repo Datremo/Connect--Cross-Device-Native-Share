@@ -35,6 +35,8 @@ export interface CachedState {
   receipts?: Receipt[]
   /** items pinned on this device (local only, never sent) */
   pins?: string[]
+  /** joined with codes no device has answered for yet: not a real session so far */
+  joining?: boolean
 }
 
 export interface Restored {

@@ -40,7 +40,7 @@ export function CopyPage({ text: initial }: { text: string }) {
     <main className="grid min-h-dvh place-items-center bg-[#F4F7FB] p-4">
       <div className="flex w-full max-w-md flex-col gap-4 rounded-[28px] bg-white p-6 shadow-[0_24px_60px_-30px_rgb(40_70_160/0.45)] ring-1 ring-[#DFE6F7]">
         <div className="flex items-center gap-2.5">
-          <img src="/assets/connect-logo.png" alt="" width={32} height={32} className="size-8 shrink-0 rounded-[10px]" />
+          <img src="/assets/connect-logo.webp" alt="" width={32} height={32} className="size-8 shrink-0 rounded-[10px]" />
           <span className="text-[15px] font-semibold text-[#111A35]">Text from Connect</span>
         </div>
         {text === null ? (

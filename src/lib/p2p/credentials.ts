@@ -30,6 +30,11 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
 export interface Credentials {
   room: string
   key: string
+  /**
+   * Opened from a link, not typed or scanned inside Connect. Anyone can send a link, so
+   * Auto-send and auto-copy stay off in this session until the user turns them on in it.
+   */
+  viaLink?: boolean
 }
 
 export function generateRoomCode(): string {
@@ -71,15 +76,34 @@ export function displayPasscode(key: string): string {
   return k.length === 12 && /^[0-9A-Z]+$/.test(k) ? `${k.slice(0, 4)}-${k.slice(4, 8)}-${k.slice(8)}` : k
 }
 
-export type CredentialError = 'room-short' | 'room-long' | 'key-short' | 'key-long'
+export type CredentialError = 'room-short' | 'room-long' | 'key-short' | 'key-long' | 'key-weak'
 
-export function validateCredentials(c: Credentials): CredentialError | null {
+/** Shortest passcode a new session accepts (joining accepts what the session already has). */
+const NEW_KEY_MIN = 8
+
+/**
+ * The passcode is the only secret: anyone on a public relay can record an encrypted
+ * handshake and guess offline, so easy passcodes are refused when a session is created.
+ */
+function isWeakPasscode(key: string): boolean {
+  if (key.length < NEW_KEY_MIN || new Set(key).size < 5) return true
+  // 12345678, ABCDEFGH, 87654321…: every step the same
+  const steps = new Set(Array.from({ length: key.length - 1 }, (_, i) => key.charCodeAt(i + 1) - key.charCodeAt(i)))
+  if (steps.size <= 2) return true
+  // digits only (dates, phone numbers) needs more length
+  if (/^\d+$/.test(key) && key.length < 12) return true
+  return /PASSW0RD|QWERTY|1ETME1N|WE1C0ME|C0NNECT/.test(key) && key.length < 14
+}
+
+/** `creating`: codes for a new session, which must also be hard to guess. */
+export function validateCredentials(c: Credentials, creating = false): CredentialError | null {
   const room = normalizeRoom(c.room)
   const key = normalizePasscode(c.key)
   if (room.length < 3) return 'room-short'
   if (room.length > 48) return 'room-long'
   if (key.length < 6) return 'key-short'
   if (key.length > 64) return 'key-long'
+  if (creating && isWeakPasscode(key)) return 'key-weak'
   return null
 }
 
@@ -88,24 +112,60 @@ export const credentialErrorText: Record<CredentialError, string> = {
   'room-long': 'Session ID can be at most 48 characters.',
   'key-short': 'Passcode needs at least 6 characters.',
   'key-long': 'Passcode can be at most 64 characters.',
+  'key-weak': 'That passcode is easy to guess. Use at least 8 mixed letters and digits, or 12 digits.',
 }
 
 /** Fragment-only link: the part after # never reaches servers, proxies or logs. */
 export function buildJoinLink(c: Credentials, origin = window.location.origin): string {
-  const p = new URLSearchParams({ room: normalizeRoom(c.room), key: normalizePasscode(c.key) })
-  return `${origin}/#${p.toString()}`
+  return `${origin}/#j=${scramble(`${normalizeRoom(c.room)}\n${normalizePasscode(c.key)}`)}`
 }
 
-/** Parse a `#room=…&key=…` fragment, a full join URL, or a raw "room key" pair. */
+/**
+ * The link shows one meaningless code instead of a readable Session ID and passcode, so they
+ * can't be read off a screen, a chat preview or a history list. This hides, it does not
+ * encrypt: whoever has the whole link can still join, which is what a link is for.
+ */
+function mask(bytes: Uint8Array, seed: number): void {
+  let x = seed || 1
+  for (let i = 0; i < bytes.length; i++) {
+    x ^= x << 13
+    x ^= x >>> 17
+    x ^= x << 5
+    bytes[i]! ^= x & 0xff
+  }
+}
+
+function scramble(text: string): string {
+  const data = new TextEncoder().encode(text)
+  const out = new Uint8Array(4 + data.length)
+  const seed = crypto.getRandomValues(new Uint32Array(1))[0]!
+  new DataView(out.buffer).setUint32(0, seed)
+  mask(data, seed)
+  out.set(data, 4)
+  return btoa(String.fromCharCode(...out)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function unscramble(code: string): string | null {
+  try {
+    const raw = Uint8Array.from(atob(code.replace(/-/g, '+').replace(/_/g, '/')), (ch) => ch.charCodeAt(0))
+    if (raw.length < 5) return null
+    const data = raw.slice(4)
+    mask(data, new DataView(raw.buffer).getUint32(0))
+    return new TextDecoder('utf-8', { fatal: true }).decode(data)
+  } catch {
+    return null
+  }
+}
+
+/** Parse a join link (or its `#j=…` part). Links from older versions (`#room=…&key=…`) still work. */
 export function parseJoinInput(input: string): Credentials | null {
   const raw = input.trim()
   if (!raw) return null
   const hashIdx = raw.indexOf('#')
-  const frag = hashIdx >= 0 ? raw.slice(hashIdx + 1) : raw.includes('room=') ? raw : ''
+  const frag = hashIdx >= 0 ? raw.slice(hashIdx + 1) : /^(room|j)=/.test(raw) ? raw : ''
   if (frag) {
     const p = new URLSearchParams(frag)
-    const room = p.get('room')
-    const key = p.get('key')
+    const [room, key] = p.has('j') ? (unscramble(p.get('j')!)?.split('\n') ?? []) : [p.get('room'), p.get('key')]
     if (room && key) {
       const c = { room: normalizeRoom(room), key: normalizePasscode(key) }
       return validateCredentials(c) ? null : c
@@ -117,12 +177,12 @@ export function parseJoinInput(input: string): Credentials | null {
 
 /** Reads credentials from location.hash and immediately scrubs them from the URL bar & history. */
 export function consumeHashCredentials(): Credentials | null {
-  if (!window.location.hash) return null
-  const c = parseJoinInput(window.location.hash)
-  if (window.location.hash.includes('key=')) {
-    history.replaceState(null, '', window.location.pathname)
-  }
-  return c
+  const hash = window.location.hash
+  // scrubbed whenever it mentions codes, also when the link is cut off or malformed
+  if (!/[#&](room|key|j)=/i.test(hash)) return null
+  history.replaceState(null, '', window.location.pathname)
+  const c = parseJoinInput(hash)
+  return c && { ...c, viaLink: true }
 }
 
 /* Tab-scoped persistence so an accidental refresh rejoins automatically.
@@ -156,7 +216,7 @@ export function loadTabSessions(): TabSessions {
       const list = (Array.isArray(v.list) ? v.list : [])
         .filter(isCreds)
         .slice(0, MAX_SESSIONS)
-        .map((c) => ({ room: c.room, key: c.key, ...(typeof c.label === 'string' && c.label ? { label: c.label.slice(0, 32) } : {}) }))
+        .map((c) => ({ room: c.room, key: c.key, ...(c.viaLink === true ? { viaLink: true } : {}), ...(typeof c.label === 'string' && c.label ? { label: c.label.slice(0, 32) } : {}) }))
       const active = typeof v.active === 'string' && list.some((c) => c.room === v.active) ? v.active : (list[0]?.room ?? null)
       return { list, active }
     }
@@ -184,8 +244,8 @@ function storeTabSessions(t: TabSessions): void {
 export function saveTabSession(s: Credentials): void {
   const t = loadTabSessions()
   const i = t.list.findIndex((c) => c.room === s.room)
-  if (i >= 0) t.list[i] = { ...t.list[i], room: s.room, key: s.key }
-  else t.list.push({ room: s.room, key: s.key })
+  if (i >= 0) t.list[i] = { ...t.list[i], room: s.room, key: s.key, viaLink: s.viaLink }
+  else t.list.push({ room: s.room, key: s.key, viaLink: s.viaLink })
   t.active ??= s.room
   storeTabSessions(t)
 }

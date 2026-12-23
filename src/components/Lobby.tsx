@@ -49,6 +49,8 @@ const LobbySheets = lazy(() => import('./LobbySheets'))
 /** Starting and joining are the same act: every device with the codes is an equal peer. */
 export interface JoinIntent {
   creds: Credentials
+  /** joining someone's session: it opens once a device in it answers */
+  join?: boolean
 }
 
 interface Props {
@@ -93,7 +95,7 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
   const submitNew = (e: FormEvent) => {
     e.preventDefault()
     const creds = { room: normalizeRoom(newRoom), key: normalizePasscode(newKey) }
-    const err = validateCredentials(creds)
+    const err = validateCredentials(creds, true)
     if (err) {
       setNewErr(credentialErrorText[err])
       if (!customize) setCustomize(true)
@@ -116,7 +118,7 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
       return
     }
     setJoinErr(null)
-    onStart({ creds })
+    onStart({ creds, join: true })
   }
 
   // Pasting a full join link into the Session ID field fills both fields.
@@ -137,7 +139,7 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
     setScanning(false)
     setJoinRoom(c.room)
     setJoinKey(displayPasscode(c.key))
-    onStart({ creds: c })
+    onStart({ creds: c, join: true })
   }
 
   const wipeDevice = async () => {
@@ -170,7 +172,7 @@ export function Lobby({ busy, error, fatal, prefill, shared, onStart, onDiscardA
         <div className="mx-auto flex h-[52px] w-full max-w-[1296px] items-center justify-between gap-4 px-5 pt-1 sm:h-16 sm:px-8 sm:pt-2 lg:h-[74px] lg:pt-0">
           <div className="flex items-center gap-3">
             <img
-              src="/assets/connect-logo.png"
+              src="/assets/connect-logo.webp"
               alt=""
               width={42}
               height={42}

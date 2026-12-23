@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { Lobby, type JoinIntent } from './components/Lobby'
 import { BrandMark } from './components/BrandMark'
@@ -8,12 +8,14 @@ import {
   loadTabSession,
   loadTabSessions,
   normalizeRoom,
+  parseJoinInput,
   setActiveTabSession,
   setTabSessionLabel,
   type Credentials,
 } from './lib/p2p/credentials'
 import { SessionsContext, type OpenResult, type Sessions } from './components/sessions'
 import { isInstalledApp, recallDevice } from './lib/p2p/resume'
+import { setUpdateGuard } from './lib/util/appUpdate'
 import { consumeShareLaunch, takeSharedPayload, type SharedPayload } from './lib/transfers/shareTarget'
 import type { SessionController } from './lib/session/controller'
 import { SessionCache, CacheMismatchError } from './lib/storage/sessionCache'
@@ -31,6 +33,36 @@ const bootHash = typeof window !== 'undefined' ? consumeHashCredentials() : null
 const bootShare = typeof window !== 'undefined' ? consumeShareLaunch() : false
 
 export type StartError = { kind: 'mismatch'; intent: JoinIntent } | { kind: 'other'; message: string }
+
+/** Library errors in plain words, without the codes in them. */
+function openErrorText(e: unknown): string {
+  const m = e instanceof Error ? e.message : String(e)
+  if (/already joined room/i.test(m)) return 'This session is already open here. Reload the page and try again.'
+  return m
+}
+
+/** One card that can't be drawn must not blank the whole app; the session itself keeps running. */
+class CrashGuard extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  override render() {
+    if (!this.state.failed) return this.props.children
+    return (
+      <div className="grid min-h-dvh place-items-center bg-canvas px-6" role="alert">
+        <div className="flex max-w-sm flex-col items-center gap-4 text-center">
+          <BrandMark className="size-14" />
+          <p className="text-[16px] font-semibold text-ink">Something on this screen broke</p>
+          <p className="text-[14px] text-ink-2">Your session and its items are safe. Reload to continue.</p>
+          <button className="h-11 rounded-full bg-[#2878F0] px-6 text-[15px] font-semibold text-white" onClick={() => window.location.reload()}>
+            Reload
+          </button>
+        </div>
+      </div>
+    )
+  }
+}
 
 function secureContextProblem(): string | null {
   if (!window.isSecureContext || !crypto?.subtle) {
@@ -50,6 +82,8 @@ export default function App() {
   const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<StartError | null>(null)
+  const [retry, setRetry] = useState<Credentials | null>(null)
+  const [sessionsEnded, setSessionsEnded] = useState(false)
   const booted = useRef(false)
   // read synchronously by open() / events; React state follows for rendering
   const list = useRef<SessionController[]>([])
@@ -84,6 +118,7 @@ export default function App() {
       else {
         activeRef.current = null
         setActive(null)
+        setSessionsEnded(true) // the link's codes are done with: don't offer them again
       }
     }
   }, [switchTo])
@@ -93,7 +128,7 @@ export default function App() {
    * peers and wipe). Joining a room that is already open just switches to it.
    */
   const open = useCallback(
-    async (creds: Credentials, discardMismatch = false, focus = true): Promise<OpenResult> => {
+    async (creds: Credentials, discardMismatch = false, focus = true, join = false): Promise<OpenResult> => {
       const room = normalizeRoom(creds.room)
       if (list.current.some((x) => x.room === room)) {
         if (focus) switchTo(room)
@@ -108,7 +143,7 @@ export default function App() {
       try {
         const { SessionController } = await loadRuntime()
         c = new SessionController(creds)
-        await c.start({ discardMismatch })
+        await c.start({ discardMismatch, join })
         list.current = [...list.current, c]
         setSessions(list.current)
         if (focus || !activeRef.current) switchTo(c.room)
@@ -116,7 +151,7 @@ export default function App() {
       } catch (e) {
         await c?.dispose().catch(() => undefined)
         if (e instanceof CacheMismatchError) return { ok: false, error: { kind: 'mismatch', intent: { creds } } }
-        return { ok: false, error: { kind: 'other', message: e instanceof Error ? e.message : String(e) } }
+        return { ok: false, error: { kind: 'other', message: openErrorText(e) } }
       } finally {
         pending.current.delete(room)
       }
@@ -129,8 +164,12 @@ export default function App() {
     async (intent: JoinIntent, discardMismatch = false) => {
       setBusy('Opening session…')
       setError(null)
-      const r = await open(intent.creds, discardMismatch)
-      if (!r.ok) setError(r.error)
+      const r = await open(intent.creds, discardMismatch, true, intent.join)
+      if (!r.ok) {
+        // the lobby's error sheets aren't on screen while another session is
+        if (list.current.length) toast.error(r.error.kind === 'other' ? r.error.message : 'That passcode doesn’t match the copy of this session kept on this device.')
+        else setError(r.error)
+      }
       setBusy(null)
       setResuming(false) // on failure the lobby shows the error
     },
@@ -196,8 +235,11 @@ export default function App() {
     void SessionCache.purgeExpired()
     if (bootShare) void takeSharedPayload().then((p) => p && setShared(p))
     // "Open with Connect" from the OS file manager (manifest file_handlers, installed app only)
-    const lq = (window as unknown as { launchQueue?: { setConsumer: (fn: (p: { files?: FileSystemFileHandle[] }) => void) => void } }).launchQueue
+    const lq = (window as unknown as { launchQueue?: { setConsumer: (fn: (p: { files?: FileSystemFileHandle[]; targetURL?: string }) => void) => void } }).launchQueue
     lq?.setConsumer((params) => {
+      // launch_handler "focus-existing": a join link opened while the app runs arrives here, not as a navigation
+      const link = params.targetURL ? parseJoinInput(params.targetURL) : null
+      if (link) return void start({ creds: { ...link, viaLink: true }, join: true })
       if (!params.files?.length) return
       void Promise.all(params.files.map((h) => h.getFile())).then((files) => setShared({ files, text: '' }))
     })
@@ -213,15 +255,45 @@ export default function App() {
       const first = t.list.find((c) => c.room === t.active) ?? t.list[0]!
       const ordered = [first, ...t.list.filter((c) => c !== first)]
       // with a #join link the saved sessions reopen in the background and the link comes on screen
-      queueMicrotask(() => void (bootHash ? Promise.all(ordered.map((c) => open(c, false, false))).then(() => start({ creds: bootHash! })) : restore(ordered)))
+      queueMicrotask(() => void (bootHash ? Promise.all(ordered.map((c) => open(c, false, false))).then(() => start({ creds: bootHash!, join: true })) : restore(ordered)))
     } else if (bootHash) {
-      queueMicrotask(() => void start({ creds: bootHash }))
+      queueMicrotask(() => void start({ creds: bootHash, join: true }))
     } else if (isInstalledApp()) {
       void recallDevice()
         .then((saved) => (saved.length ? restore(saved) : setResuming(false)))
         .catch(() => setResuming(false))
     }
   }, [start, open, fatal])
+
+  // Installing the app from this tab opens a window that knows nothing of the open sessions
+  // (or turns this very tab into one): hand them over, so it doesn't start signed out.
+  useEffect(() => {
+    const handOver = () => list.current.forEach((c) => c.rememberCodes(true))
+    const standalone = matchMedia('(display-mode: standalone)')
+    const onMode = () => standalone.matches && handOver()
+    window.addEventListener('appinstalled', handOver)
+    standalone.addEventListener('change', onMode)
+    setUpdateGuard(() => ({
+      hasSession: list.current.length > 0,
+      busy: pending.current.size > 0 || list.current.some((c) => c.holdsUnsaved) || !!(document.getElementById('composer') as HTMLTextAreaElement | null)?.value.trim(),
+    }))
+    return () => {
+      window.removeEventListener('appinstalled', handOver)
+      standalone.removeEventListener('change', onMode)
+    }
+  }, [])
+
+  // A join link opened in a tab where Connect already runs only changes the #fragment: read
+  // it, and take the codes out of the address bar, right away.
+  useEffect(() => {
+    if (fatal) return
+    const onHash = () => {
+      const creds = consumeHashCredentials()
+      if (creds) void start({ creds, join: true })
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [start, fatal])
 
   const shareDone = useCallback(() => setShared(null), [])
 
@@ -231,7 +303,7 @@ export default function App() {
     [sessions, labels, unread],
   )
   const openAdd = useCallback(() => setAdding(true), [])
-  const openFocused = useCallback((creds: Credentials, discard?: boolean) => open(creds, discard, true), [open])
+  const openFocused = useCallback((creds: Credentials, opts?: { discardMismatch?: boolean; join?: boolean }) => open(creds, opts?.discardMismatch, true, opts?.join), [open])
   const switcher = useMemo<Sessions>(
     () => ({ list: tabs, active: active ?? '', max: MAX_SESSIONS, switchTo, rename, openAdd, open: openFocused }),
     [tabs, active, switchTo, rename, openAdd, openFocused],
@@ -240,9 +312,20 @@ export default function App() {
   if (current) {
     return (
       <SessionsContext.Provider value={switcher}>
-        <Suspense fallback={<Restoring room={current.room} />}>
-          <SessionView key={current.uid} controller={current} onExit={() => remove(current.room)} shared={shared} onSharedSent={shareDone} />
-        </Suspense>
+        <CrashGuard key={current.uid}>
+          <Suspense fallback={<Restoring room={current.room} />}>
+            <SessionView
+              controller={current}
+              onExit={() => {
+                // Join found nobody: back to the lobby with the codes filled in, to fix a typo
+                setRetry(current.getSnapshot().endedBy === 'gave-up' ? { room: current.room, key: current.passcode } : null)
+                remove(current.room)
+              }}
+              shared={shared}
+              onSharedSent={shareDone}
+            />
+          </Suspense>
+        </CrashGuard>
         <Suspense fallback={null}>{adding && <AddSessionSheet onClose={() => setAdding(false)} />}</Suspense>
       </SessionsContext.Provider>
     )
@@ -254,7 +337,7 @@ export default function App() {
       shared={shared}
       error={error}
       fatal={fatal}
-      prefill={bootHash}
+      prefill={retry ?? (sessionsEnded ? null : bootHash)}
       onStart={(intent) => void start(intent)}
       onDiscardAndStart={(intent) => void start(intent, true)}
       onDismissError={() => setError(null)}

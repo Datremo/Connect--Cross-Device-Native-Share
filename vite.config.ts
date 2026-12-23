@@ -8,12 +8,13 @@ import { VitePWA } from 'vite-plugin-pwa'
 // `--mode lan` (npm run dev:lan / preview:lan) serves HTTPS with a self-signed
 // cert so phones on the same Wi-Fi get a secure context (WebCrypto, camera,
 // clipboard all require one).
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, command }) => {
   const plugins: PluginOption[] = [
     react(),
     tailwindcss(),
     VitePWA({
-      registerType: 'autoUpdate',
+      // the new version waits; src/lib/util/appUpdate.ts switches to it when nothing is lost
+      registerType: 'prompt',
       injectRegister: false,
       includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
       manifest: {
@@ -64,12 +65,12 @@ export default defineConfig(({ mode }) => {
       },
       workbox: {
         // App shell only. Session content never lives in Cache Storage.
-        globPatterns: ['**/*.{js,css,html,svg,png,woff2,webmanifest}'],
+        globPatterns: ['**/*.{js,css,html,svg,png,webp,woff2,webmanifest}'],
         navigateFallback: '/index.html',
         // streamed downloads of large received files are answered by stream-sw.js, never the shell
         navigateFallbackDenylist: [/^\/__connect-dl\//, /^\/share-target/],
         // both register fetch handlers before Workbox's: streams and the share sheet, nothing cached
-        importScripts: ['stream-sw.js', 'share-sw.js'],
+        importScripts: ['stream-sw.js', 'share-sw.js', 'update-sw.js'],
         runtimeCaching: [],
         cleanupOutdatedCaches: true,
         maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
@@ -82,6 +83,7 @@ export default defineConfig(({ mode }) => {
   return {
     plugins,
     resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
+    define: { __BUILD__: command === 'build' ? Date.now() : 0 },
     worker: { format: 'es' },
     build: {
       target: 'es2022',

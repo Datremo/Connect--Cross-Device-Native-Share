@@ -11,7 +11,8 @@ import type { Credentials } from './credentials'
  * here: AES-GCM encrypted under a random, non-extractable device key, in their
  * own IndexedDB database, for 24 h after the app was last used. Log out, End &
  * Wipe and "Erase all local data" delete the whole database. A browser tab never
- * writes here; it keeps the tab-scoped behaviour.
+ * writes here, except at the moment the user installs the app from it: the new app
+ * window starts empty, so the open sessions are handed to it (`installing`).
  */
 
 const DB = 'connect-resume'
@@ -58,7 +59,7 @@ async function readList(): Promise<{ key: CryptoKey | null; list: Credentials[];
   const list = raw.filter(
     (c): c is Credentials => !!c && typeof (c as Credentials).room === 'string' && typeof (c as Credentials).key === 'string',
   )
-  return { key: rec.key, list: list.map((c) => ({ room: c.room, key: c.key })), at: rec.at }
+  return { key: rec.key, list: list.map((c) => ({ room: c.room, key: c.key, viaLink: c.viaLink === true })), at: rec.at }
 }
 
 async function writeList(key: CryptoKey | null, list: Credentials[]): Promise<void> {
@@ -83,12 +84,12 @@ const serial = <T>(fn: () => Promise<T>): Promise<T> => {
 }
 
 /** Encrypts and stores this open session (installed app only); refreshes the 24 h window. */
-export function rememberDevice(c: Credentials): Promise<void> {
-  if (!isInstalledApp()) return Promise.resolve()
+export function rememberDevice(c: Credentials, installing = false): Promise<void> {
+  if (!installing && !isInstalledApp()) return Promise.resolve()
   return serial(async () => {
     try {
       const cur = await readList().catch(() => ({ key: null, list: [] as Credentials[], at: 0 }))
-      const list = [...cur.list.filter((x) => x.room !== c.room), { room: c.room, key: c.key }].slice(-4)
+      const list = [...cur.list.filter((x) => x.room !== c.room), { room: c.room, key: c.key, viaLink: c.viaLink }].slice(-4)
       await writeList(cur.key, list)
     } catch {
       /* storage unavailable: the app just falls back to the lobby after a relaunch */

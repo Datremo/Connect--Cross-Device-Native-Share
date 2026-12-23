@@ -724,7 +724,7 @@ function ImageBody({ item, wide }: { item: ItemView; wide: boolean }) {
 
   const copyImage = async () => {
     try {
-      await writeImage(await c.ensureBlob(item.meta.id, 0))
+      await writeImage(c.ensureBlob(item.meta.id, 0))
       markCopied()
       haptic()
       c.markReceipt(item.meta.id, 'copied')
@@ -977,7 +977,7 @@ function CompactBody({ item, onCopied }: { item: ItemView; onCopied: () => void 
   }
   const copyImage = async () => {
     try {
-      await writeImage(await c.ensureBlob(meta.id, 0))
+      await writeImage(c.ensureBlob(meta.id, 0))
       haptic()
       c.markReceipt(meta.id, 'copied')
       toast.success('Image copied', { id: 'copied', duration: 1400 })

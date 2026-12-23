@@ -25,12 +25,14 @@ export function copyLinkFor(text: string): string {
 
 /** Reads and strips a #copy= fragment; null when the page was not opened from such a link. */
 export function takeCopyText(): string | null {
-  if (!window.location.hash.startsWith(PREFIX)) return null
+  const hash = window.location.hash
+  if (!hash.startsWith(PREFIX)) return null
+  // out of the address bar and history first, also when it can't be decoded
+  history.replaceState(null, '', window.location.pathname + window.location.search)
   try {
-    const b64 = window.location.hash.slice(PREFIX.length).replace(/-/g, '+').replace(/_/g, '/')
+    const b64 = hash.slice(PREFIX.length).replace(/-/g, '+').replace(/_/g, '/')
     const bin = atob(b64)
     const text = new TextDecoder().decode(Uint8Array.from(bin, (ch) => ch.charCodeAt(0)))
-    history.replaceState(null, '', window.location.pathname + window.location.search)
     return text
   } catch {
     return null

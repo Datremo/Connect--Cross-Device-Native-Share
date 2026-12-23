@@ -23,6 +23,7 @@ import {
   type Credentials,
 } from '../p2p/credentials'
 import { forgetDevice, rememberDevice } from '../p2p/resume'
+import { BUILD, NEWER_BUILD_EVENT } from '../util/build'
 import { detectDevice, loadNickname, saveNickname, type DeviceInfo } from '../p2p/device'
 import { startEndBeacon, startOldRoomGuard, stopEndBeacon } from '../p2p/endBeacon'
 import { isChunkRequest, isDigestRequest, parseCtl, type ByeReason, type CtlMessage, type DeviceProfile, type Receipt, type ReceiptAction } from '../p2p/protocol'
@@ -207,7 +208,18 @@ export interface SessionIssue {
   message: string
 }
 
+/** Joined with codes no device has answered for yet (see JoinGate). */
+export interface JoiningView {
+  since: number
+  /** an end listener answered: this session was ended for everyone */
+  ended: boolean
+  /** a device is there, but with another passcode */
+  wrongPasscode: boolean
+}
+
 export interface SessionSnapshot {
+  /** null once a device answered, or for a session started here */
+  joining: JoiningView | null
   status: ConnStatus
   room: string
   passcode: string
@@ -291,6 +303,11 @@ const AUTO_COPY_KEY = 'cb.autocopy'
 
 /** A device that drops and returns within this window (refresh, app switch) gets no left / joined toasts. */
 const LEAVE_GRACE_MS = 12_000
+/**
+ * `since` of a device that joined and has met nobody yet: later than any real session, so
+ * it always converges onto the one it was looking for, whoever opened the app first.
+ */
+const JOINING_SINCE = 8e15
 /**
  * A device that said it went to the background (app switch on a phone, another tab or app
  * on a PC) stays in the session this long even if its OS pauses it: listed as "in the
@@ -451,6 +468,8 @@ interface PeerRec {
 
 export interface StartOptions {
   discardMismatch?: boolean
+  /** joining someone's session (not starting one): it counts only once a device answers */
+  join?: boolean
 }
 
 const expectedChunkBytes = (f: FileRec, i: number): number =>
@@ -518,6 +537,10 @@ export class SessionController extends Emitter {
   private endKey: string | null = null
   /** this device minted the session's epoch at start (it becomes host once its identity resolves) */
   private mintedHere = false
+  private joining: JoiningView | null = null
+  /** end listeners met in this room: connections, but not devices of the session */
+  private ghosts = new Set<string>()
+  private viaLink: boolean
   private removed = false
   private rekeying = false
   /** the previous cache while it is copied into the new one after new codes */
@@ -620,6 +643,8 @@ export class SessionController extends Emitter {
     super()
     this._room = normalizeRoom(creds.room)
     this._passcode = normalizePasscode(creds.key)
+    this.viaLink = creds.viaLink === true
+    if (this.viaLink) this.autoCopy = false
     this.device = detectDevice()
   }
 
@@ -653,6 +678,10 @@ export class SessionController extends Emitter {
       this.createdAt = Date.now()
       this.mintedHere = !restored.items.length
     }
+    if (!restored.items.length && (restored.state?.joining || (opts.join && this.mintedHere))) {
+      this.joining = { since: Date.now(), ended: false, wrongPasscode: false }
+      this.createdAt = JOINING_SINCE
+    }
     for (const meta of restored.items) {
       if (this.deleted.has(meta.id) || meta.epoch !== this.epoch) continue
       const rec = this.makeRec(meta, null)
@@ -677,11 +706,10 @@ export class SessionController extends Emitter {
     this.selfUserId = self.userId
     // a fresh session: this device started it, so it is the host (until another device's
     // older epoch wins, whose host then takes over)
-    if (this.mintedHere && !this.host) await this.claimHost(1)
+    if (this.mintedHere && !this.host && !this.joining) await this.claimHost(1)
 
     this.scheduleSave()
-    saveTabSession({ room: this.room, key: this.passcode })
-    void rememberDevice({ room: this.room, key: this.passcode })
+    this.rememberCodes()
 
     window.addEventListener('online', this.onOnline)
     window.addEventListener('offline', this.onOffline)
@@ -711,6 +739,58 @@ export class SessionController extends Emitter {
     // restored complete items make this device a holder at once; wanted fetches resume when peers appear
   }
 
+  /** Keeps this session for a refresh and for the installed app (`installing`: being installed from this tab right now). */
+  rememberCodes(installing = false): void {
+    if (this.disposed) return
+    const creds = { room: this.room, key: this.passcode, ...(this.viaLink ? { viaLink: true } : {}) }
+    saveTabSession(creds)
+    void rememberDevice(creds, installing)
+  }
+
+  /** Auto-send and auto-copy may follow this device's saved preference in this session. */
+  get allowsAuto(): boolean {
+    return !this.viaLink
+  }
+
+  /** The user turned an automatic feature on in this very session. */
+  allowAuto(): void {
+    if (!this.viaLink) return
+    this.viaLink = false
+    this.rememberCodes()
+  }
+
+  /* ---------------------------- joining ---------------------------- */
+
+  /** A device answered: the session exists. */
+  private foundSession(epoch: string, since: number, host: string | null): void {
+    this.joining = null
+    // two devices that both only joined: nobody started it, so the one whose epoch stays is the host
+    if (!host && !this.host && epoch !== this.epoch && !this.yieldsTo(epoch, since)) {
+      this.createdAt = Date.now()
+      void this.claimHost(1).then(() => {
+        for (const [pid, p] of this.peers) this.sendTo(pid, this.helloMessage(p.userId))
+      })
+    }
+    this.scheduleSave()
+    this.changed()
+  }
+
+  /** Nobody answered, and the user wants a session with these codes anyway. */
+  openAnyway(): void {
+    if (!this.joining || this.disposed) return
+    this.joining = null
+    this.createdAt = Date.now()
+    void this.claimHost(1)
+    this.scheduleSave()
+    this.changed()
+  }
+
+  /** Back to the codes: nothing was joined, so nothing is kept. */
+  async giveUpJoin(): Promise<void> {
+    if (!this.joining) return
+    await this.teardown(null, { gaveUp: true })
+  }
+
   private connect(): void {
     // this tab is back in the room: an end listener left from an earlier session here must not answer
     stopEndBeacon(this.room)
@@ -731,7 +811,10 @@ export class SessionController extends Emitter {
       room.onPeerLeave(({ peerId }) => this.afterBoot(() => this.onPeerLeave(peerId))),
       room.onError((err) => {
         // wrong passcode: Trystero can't decrypt the signaling, or the relay handshake's MAC fails
-        if (err.code === 'decrypt-failed' || err.code === 'auth-failed') this.lastDecryptFail = Date.now()
+        if (err.code === 'decrypt-failed' || err.code === 'auth-failed') {
+          this.lastDecryptFail = Date.now()
+          if (this.joining) this.joining = { ...this.joining, wrongPasscode: true }
+        }
         else if (err.code === 'peer-connect-failed') {
           const leftAt = this.departed.get(err.peerId)
           if (leftAt !== undefined && Date.now() - leftAt < 90_000) return // a replayed offer from a device that left
@@ -754,7 +837,7 @@ export class SessionController extends Emitter {
         if (msg) this.afterBoot(() => this.onCtl(msg, ctx.peerId, ctx.userId))
       }),
       chunk.onRequest(async (data, ctx) => this.serveChunk(data, ctx.userId)),
-      h.digest.onRequest(async (data) => this.serveDigest(data)),
+      h.digest.onRequest(async (data, ctx) => this.serveDigest(data, ctx.userId)),
       profile.onChange((_value, ctx) => {
         this.afterBoot(() => {
           if (!ctx.self && !ctx.removed) this.announceDevice(ctx.userId)
@@ -854,7 +937,7 @@ export class SessionController extends Emitter {
     if (hidden) {
       this.hiddenSince = Date.now()
       // the installed app's 24 h "stay signed in" window counts from last use
-      void rememberDevice({ room: this.room, key: this.passcode })
+      void rememberDevice({ room: this.room, key: this.passcode, viaLink: this.viaLink })
       return
     }
     this.lastVisibleAt = Date.now()
@@ -1120,6 +1203,7 @@ export class SessionController extends Emitter {
   /* ---------------------------- peers ---------------------------- */
 
   private onPeerJoin(peerId: string, userId: string): void {
+    if (this.ghosts.has(peerId)) return
     this.peers.set(peerId, { userId, latency: null, path: 'unknown' })
     this.hadPeers = true
     this.lastPeerSeen = Date.now()
@@ -1235,6 +1319,17 @@ export class SessionController extends Emitter {
     return !meta.to || !userId || meta.from.userId === userId || meta.to.includes(userId)
   }
 
+  /** Whether `userId` may pull this item's bytes: the same rule as for its card. */
+  private mayPull(rec: ItemRec | undefined, userId: string): rec is ItemRec {
+    return !!rec && this.visibleTo(rec.meta, userId) && !expired(rec.meta)
+  }
+
+  /** To every device that may know about this item (all, unless it was sent to chosen ones). */
+  private sendAbout(meta: ItemMeta | undefined, msg: CtlMessage): void {
+    if (!meta?.to) return this.sendTo(null, msg)
+    for (const [pid, p] of this.peers) if (this.visibleTo(meta, p.userId)) this.sendTo(pid, msg)
+  }
+
   private helloMessage(forUser?: string): CtlMessage {
     const items: ItemMeta[] = []
     const have: string[] = []
@@ -1251,11 +1346,19 @@ export class SessionController extends Emitter {
       deleted: [...this.deleted],
       have,
       ended: [...this.endedEpochs].slice(-32),
-      receipts: this.allReceipts(),
+      receipts: this.allReceipts(forUser),
       host: this.host,
       hostAt: this.hostAt,
       endHash: this.endHash,
+      build: BUILD,
     }
+  }
+
+  /** Reloading now would lose something: a transfer in progress, or a large original only this tab holds. */
+  get holdsUnsaved(): boolean {
+    if (this.activeTransfers() > 0) return true
+    for (const rec of this.items.values()) for (const f of rec.files) if (f.blob && isLiveSize(f.entry.size)) return true
+    return false
   }
 
   /* ---------------------------- host ---------------------------- */
@@ -1396,9 +1499,9 @@ export class SessionController extends Emitter {
       this.oldCache = oldCache
       this.endedEpochs = new Set()
       this.fingerprint = null
-      renameTabSession(oldRoom, { room, key })
+      renameTabSession(oldRoom, { room, key }) // keeps its label and link flag
       await forgetDevice(oldRoom)
-      void rememberDevice({ room, key })
+      void rememberDevice({ room, key, viaLink: this.viaLink })
       this.releaseLock = holdSessionLock(sessionLockName(room))
       this.saveNow()
       this.connect()
@@ -1486,6 +1589,7 @@ export class SessionController extends Emitter {
     if (this.disposed) return
     switch (msg.t) {
       case 'hello': {
+        if (msg.build > BUILD) window.dispatchEvent(new Event(NEWER_BUILD_EVENT))
         this.learnEnded(msg.ended)
         if (msg.epoch && this.endedEpochs.has(msg.epoch)) {
           // a stale device from a session that was ended: tell it to wipe
@@ -1495,11 +1599,15 @@ export class SessionController extends Emitter {
         }
         this.markHave(peerId, userId, msg.have)
         if (!msg.epoch) return // still starting: it says hello again once it has an epoch
+        if (this.joining) this.foundSession(msg.epoch, msg.since, msg.host)
         if (!this.isOurEpoch(msg.epoch)) {
           // we hold the older epoch: our hello (already sent on join) makes the peer converge
           if (!this.yieldsTo(msg.epoch, msg.since)) return
           this.switchEpoch(msg.epoch, msg.since, msg)
-        } else this.mergeHost(msg.host, msg.hostAt, msg.endHash)
+        } else {
+          if (msg.since > 0 && msg.since < this.createdAt) this.createdAt = msg.since
+          this.mergeHost(msg.host, msg.hostAt, msg.endHash)
+        }
         for (const id of msg.deleted) this.applyDelete(id)
         let added = 0
         for (const m of msg.items) {
@@ -1537,6 +1645,15 @@ export class SessionController extends Emitter {
       case 'have':
         this.markHave(peerId, userId, msg.keys)
         this.autoFetchSweep()
+        break
+      case 'gone':
+        // an end listener, not a device: the session that used these codes is over
+        this.ghosts.add(peerId)
+        this.peers.delete(peerId)
+        this.misses.delete(peerId)
+        if (!this.peers.size && !this.announced.size) this.hadPeers = false
+        if (this.joining) this.joining = { ...this.joining, ended: true }
+        this.changed()
         break
       case 'end': {
         if (!this.isOurEpoch(msg.epoch)) break
@@ -1611,9 +1728,9 @@ export class SessionController extends Emitter {
     return true
   }
 
-  private allReceipts(): Receipt[] {
+  private allReceipts(forUser?: string): Receipt[] {
     const out: Receipt[] = []
-    for (const rec of this.items.values()) out.push(...rec.receipts.values())
+    for (const rec of this.items.values()) if (this.visibleTo(rec.meta, forUser)) out.push(...rec.receipts.values())
     return out.slice(-5000)
   }
 
@@ -1623,7 +1740,7 @@ export class SessionController extends Emitter {
     const name = (this.nickname || this.device.label).slice(0, 48)
     const at = Date.now()
     if (!this.addReceipt({ itemId, userId: this.selfUserId, name, action, at })) return
-    this.sendTo(null, { t: 'receipt', itemId, action, at, name })
+    this.sendAbout(this.items.get(itemId)?.meta, { t: 'receipt', itemId, action, at, name })
     this.scheduleSave()
     this.changed()
   }
@@ -1732,7 +1849,7 @@ export class SessionController extends Emitter {
 
   get canSend(): boolean {
     // the epoch exists from the start; the signed identity resolves a moment later
-    return !!this.epoch && !!this.selfUserId && !this.disposed
+    return !!this.epoch && !!this.selfUserId && !this.disposed && !this.joining
   }
 
   private newMeta(kind: ItemKind, files: FileEntry[], extra: Partial<ItemMeta> = {}): ItemMeta {
@@ -1794,9 +1911,7 @@ export class SessionController extends Emitter {
     void this.cache?.putItem(meta)
     // alone for a moment (the others are reconnecting): kept here and sent in hello on their return
     if (this.peers.size === 0 && this.hadPeers) this.pendingSync.add(meta.id)
-    if (meta.to) {
-      for (const [pid, p] of this.peers) if (this.visibleTo(meta, p.userId)) this.sendTo(pid, { t: 'add', item: meta })
-    } else this.sendTo(null, { t: 'add', item: meta })
+    this.sendAbout(meta, { t: 'add', item: meta })
     void this.persistLocalSources(rec)
     this.changed()
   }
@@ -1942,7 +2057,7 @@ export class SessionController extends Emitter {
       }
       await Promise.all(Array.from({ length: Math.min(PULL_WINDOW, missing.length) }, lane))
       await this.assemble(f)
-      this.sendTo(null, { t: 'have', keys: [f.key] })
+      this.sendAbout(this.items.get(f.itemId)?.meta, { t: 'have', keys: [f.key] })
     }
     const p = run()
       .catch((e: unknown) => {
@@ -2147,7 +2262,7 @@ export class SessionController extends Emitter {
     const rec = parsed ? this.items.get(parsed.itemId) : undefined
     const f = parsed ? rec?.files[parsed.fileIdx] : undefined
     const peer = this.peers.get(peerId)
-    if (!rec || !f || !f.complete || !peer) return null
+    if (!f || !f.complete || !peer || !this.mayPull(rec, peer.userId)) return null
     return {
       chunks: f.entry.chunks,
       chunkBytes: (i) => expectedChunkBytes(f, i),
@@ -2376,11 +2491,12 @@ export class SessionController extends Emitter {
     return f.root
   }
 
-  private async serveDigest(data: JsonValue): Promise<ArrayBuffer> {
+  private async serveDigest(data: JsonValue, userId: string): Promise<ArrayBuffer> {
     if (!isDigestRequest(data)) throw new Error('bad request')
     const parsed = parseFileKey(data.key)
-    const f = parsed ? this.items.get(parsed.itemId)?.files[parsed.fileIdx] : undefined
-    if (!f || !f.complete) throw new Error('not available')
+    const rec = parsed ? this.items.get(parsed.itemId) : undefined
+    const f = parsed ? rec?.files[parsed.fileIdx] : undefined
+    if (!f || !f.complete || !this.mayPull(rec, userId)) throw new Error('not available')
     return (await this.fileRoot(f)).slice().buffer
   }
 
@@ -2415,7 +2531,7 @@ export class SessionController extends Emitter {
     const parsed = parseFileKey(data.key)
     const rec = parsed ? this.items.get(parsed.itemId) : undefined
     const f = parsed ? rec?.files[parsed.fileIdx] : undefined
-    if (!rec || !f || data.index >= f.entry.chunks) throw new Error('not found')
+    if (!f || data.index >= f.entry.chunks || !this.mayPull(rec, userId)) throw new Error('not found')
     const buf = await this.readChunk(f, data.index)
     if (!buf) throw new Error('not available')
     // a streamed save will ask for the root at the end: hash alongside the transfer
@@ -2488,6 +2604,7 @@ export class SessionController extends Emitter {
   /** Received text is copied to this device's clipboard on arrival (or when the page next gets focus). */
   setAutoCopy(on: boolean): void {
     this.autoCopy = on
+    if (on) this.allowAuto()
     try {
       localStorage.setItem(AUTO_COPY_KEY, on ? '1' : '0')
     } catch {
@@ -2637,7 +2754,7 @@ export class SessionController extends Emitter {
    * host's end secret, so this device can relay the end to one that was away. `removed`:
    * the host removed this device (no end to remember or relay).
    */
-  private async teardown(by: string | null, opts: { proof?: string | null; removed?: boolean } = {}): Promise<void> {
+  private async teardown(by: string | null, opts: { proof?: string | null; removed?: boolean; gaveUp?: boolean } = {}): Promise<void> {
     if (this.disposed) return
     this.stopBackground()
     this.disposed = true
@@ -2677,7 +2794,7 @@ export class SessionController extends Emitter {
     await forgetDevice(this.room)
     // Device-wide traces (clipboard fingerprints, nickname, Trystero identity) go with the
     // last open session only: other sessions in this tab still use them.
-    if (openSessions.size === 0) {
+    if (openSessions.size === 0 && !opts.gaveUp) {
       forgetAppClipboard()
       saveNickname('')
       await clearUserIdentity(APP_ID).catch(() => undefined)
@@ -2685,7 +2802,7 @@ export class SessionController extends Emitter {
     this.nickname = ''
     this.epoch = null
     this.aliases.clear()
-    this.endedBy = by ?? 'left'
+    this.endedBy = by ?? (opts.gaveUp ? 'gave-up' : 'left')
     this.status = 'ended'
     this.emitEvent({ type: 'ended', by: this.endedBy })
     this.changed()
@@ -2728,6 +2845,7 @@ export class SessionController extends Emitter {
       hostAt: this.hostAt,
       endHash: this.endHash,
       endKey: this.amHost ? this.endKey : null,
+      ...(this.joining ? { joining: true } : {}),
     }
     void this.cache.saveState(state)
   }
@@ -2847,6 +2965,7 @@ export class SessionController extends Emitter {
     }
 
     this.snap = {
+      joining: this.joining,
       status,
       room: this.room,
       passcode: this.passcode,

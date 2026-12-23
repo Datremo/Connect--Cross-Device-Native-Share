@@ -124,7 +124,7 @@ export default function Lightbox({ target: start, onClose }: { target: PreviewTa
 
   const copyImage = async () => {
     try {
-      await writeImage(await c.ensureBlob(target.itemId, target.idx))
+      await writeImage(c.ensureBlob(target.itemId, target.idx))
       markCopied()
       haptic()
       c.markReceipt(target.itemId, 'copied')

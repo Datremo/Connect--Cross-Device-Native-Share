@@ -112,7 +112,12 @@ export function itemTitle(item: ItemMeta): string {
 /* ---------- runtime validation of untrusted metas from peers ---------- */
 
 const isStr = (v: unknown, max = 4096): v is string => typeof v === 'string' && v.length <= max
-const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
+/** whole, exact and never negative: sizes, counts and times */
+const isNum = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0
+/** beyond this `new Date()` is invalid, and formatting it throws */
+const isDate = (v: unknown): v is number => isNum(v) && v <= 8.64e15
+/** No absolute, drive or parent paths, with either separator: a ZIP of the folder must unpack inside itself. */
+const isSafePath = (p: string): boolean => !/^[\\/]|^[a-z]:|\0/i.test(p) && !p.split(/[\\/]/).some((seg) => seg === '..')
 const KINDS: readonly string[] = ['text', 'image', 'file', 'folder']
 const FORMATS: readonly string[] = ['plain', 'url', 'code']
 export const MAX_FILES_PER_ITEM = 20_000
@@ -120,7 +125,7 @@ export const MAX_FILES_PER_ITEM = 20_000
 export function isValidItemMeta(v: unknown): v is ItemMeta {
   if (!v || typeof v !== 'object') return false
   const m = v as Record<string, unknown>
-  if (!isStr(m.id, 64) || !isStr(m.epoch, 64) || !isNum(m.createdAt)) return false
+  if (!isStr(m.id, 64) || !isStr(m.epoch, 64) || !isDate(m.createdAt)) return false
   if (typeof m.kind !== 'string' || !KINDS.includes(m.kind)) return false
   if (!isNum(m.totalSize) || !isNum(m.chunkSize) || m.chunkSize < 1024 || m.chunkSize > 4 * 1024 * 1024) return false
   const from = m.from as Record<string, unknown> | undefined
@@ -129,7 +134,7 @@ export function isValidItemMeta(v: unknown): v is ItemMeta {
   if (m.textFormat !== undefined && (typeof m.textFormat !== 'string' || !FORMATS.includes(m.textFormat))) return false
   if (m.name !== undefined && !isStr(m.name, 512)) return false
   if (m.to !== undefined && (!Array.isArray(m.to) || m.to.length > 16 || !m.to.every((u) => isStr(u, 256)))) return false
-  if (m.expiresAt !== undefined && !isNum(m.expiresAt)) return false
+  if (m.expiresAt !== undefined && !isDate(m.expiresAt)) return false
   if (m.group !== undefined && !isStr(m.group, 64)) return false
   if (!Array.isArray(m.files) || m.files.length > MAX_FILES_PER_ITEM) return false
   let total = 0
@@ -138,7 +143,7 @@ export function isValidItemMeta(v: unknown): v is ItemMeta {
     const e = f as Record<string, unknown>
     if (!isStr(e.path, 2048) || !isStr(e.name, 512) || !isStr(e.type, 256) || !isNum(e.size) || !isNum(e.chunks)) return false
     if (e.chunks !== chunkCount(e.size, m.chunkSize)) return false
-    if (e.path.split('/').some((seg) => seg === '..')) return false
+    if (!isSafePath(e.path)) return false
     total += e.size
   }
   if (total !== m.totalSize) return false

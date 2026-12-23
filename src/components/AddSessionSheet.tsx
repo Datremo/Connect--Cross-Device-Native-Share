@@ -1,5 +1,5 @@
 import { lazy, Suspense, useId, useState, type FormEvent } from 'react'
-import { Loader2, Plus, RefreshCw, ScanLine } from 'lucide-react'
+import { Loader2, PencilLine, Plus, RotateCw, ScanLine } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   credentialErrorText,
@@ -34,26 +34,27 @@ export default function AddSessionSheet({ onClose }: { onClose: () => void }) {
   const [tab, setTab] = useState<'new' | 'join'>('new')
   const [newRoom, setNewRoom] = useState(generateRoomCode)
   const [newKey, setNewKey] = useState(generatePasscode)
+  const [custom, setCustom] = useState(false)
   const [joinRoom, setJoinRoom] = useState('')
   const [joinKey, setJoinKey] = useState('')
   const [scanning, setScanning] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [mismatch, setMismatch] = useState<Credentials | null>(null)
-  const ids = { room: useId(), key: useId(), err: useId() }
+  const ids = { room: useId(), key: useId(), nroom: useId(), nkey: useId(), err: useId() }
 
   const close = () => {
     setOpen(false)
     setTimeout(onClose, 250)
   }
 
-  const go = async (creds: Credentials, discard = false) => {
+  const go = async (creds: Credentials, discard = false, join = tab === 'join') => {
     if (!sessions) return
-    const bad = validateCredentials(creds)
+    const bad = validateCredentials(creds, !join)
     if (bad) return setErr(credentialErrorText[bad])
     setBusy(true)
     setErr(null)
-    const r = await sessions.open(creds, discard)
+    const r = await sessions.open(creds, { discardMismatch: discard, join })
     setBusy(false)
     if (r.ok) {
       if (r.existed) toast('Already open', { description: `Switched to ${creds.room}.`, id: 'session-exists' })
@@ -84,7 +85,13 @@ export default function AddSessionSheet({ onClose }: { onClose: () => void }) {
     setScanning(false)
     setJoinRoom(c.room)
     setJoinKey(displayPasscode(c.key))
-    void go(c)
+    void go(c, false, true)
+  }
+
+  const reroll = () => {
+    setNewRoom(generateRoomCode())
+    setNewKey(generatePasscode())
+    setErr(null)
   }
 
   const full = !!sessions && sessions.list.length >= sessions.max
@@ -143,31 +150,75 @@ export default function AddSessionSheet({ onClose }: { onClose: () => void }) {
 
           {tab === 'new' ? (
             <div className="flex flex-col gap-3">
-              <div className="grid grid-cols-[1fr_auto] items-end gap-2">
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="text-[12.5px] font-medium text-ink-2">Session ID</span>
-                  <span className="truncate rounded-[14px] bg-mist px-4 py-2.5 font-mono text-[16px] font-medium" translate="no">
-                    {newRoom}
-                  </span>
-                </div>
+              {custom ? (
+                <>
+                  <label htmlFor={ids.nroom} className="flex flex-col gap-1">
+                    <span className="text-[12.5px] font-medium text-ink-2">Session ID</span>
+                    <input
+                      id={ids.nroom}
+                      value={newRoom}
+                      onChange={(e) => setNewRoom(e.target.value)}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      translate="no"
+                      aria-describedby={err ? ids.err : undefined}
+                      className={cn(inputCls, 'font-mono')}
+                    />
+                  </label>
+                  <label htmlFor={ids.nkey} className="flex flex-col gap-1">
+                    <span className="text-[12.5px] font-medium text-ink-2">Passcode</span>
+                    <input
+                      id={ids.nkey}
+                      value={newKey}
+                      onChange={(e) => setNewKey(e.target.value)}
+                      autoComplete="off"
+                      autoCapitalize="characters"
+                      spellCheck={false}
+                      translate="no"
+                      className={cn(inputCls, 'font-mono')}
+                    />
+                    <span className="text-[12.5px] text-ink-2">At least 8 mixed letters and digits.</span>
+                  </label>
+                </>
+              ) : (
+                <>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className="text-[12.5px] font-medium text-ink-2">Session ID</span>
+                    <span className="truncate rounded-[14px] bg-mist px-4 py-2.5 font-mono text-[16px] font-medium" translate="no">
+                      {newRoom}
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[12.5px] font-medium text-ink-2">Passcode</span>
+                    <span className="rounded-[14px] bg-mist px-4 py-2.5 font-mono text-[16px] font-medium tracking-[0.06em]" translate="no">
+                      {displayPasscode(newKey)}
+                    </span>
+                  </div>
+                </>
+              )}
+              <div className="grid grid-cols-2 gap-2">
+                <Button type="button" variant="ghost" onClick={reroll} disabled={busy} className="h-10 rounded-full text-[14px]">
+                  <RotateCw aria-hidden /> New codes
+                </Button>
                 <Button
                   type="button"
                   variant="ghost"
-                  size="icon"
-                  aria-label="New codes"
+                  aria-pressed={custom}
+                  disabled={busy}
+                  className="h-10 rounded-full text-[14px]"
                   onClick={() => {
-                    setNewRoom(generateRoomCode())
-                    setNewKey(generatePasscode())
+                    if (custom) reroll()
+                    else {
+                      setNewRoom('')
+                      setNewKey('')
+                    }
+                    setCustom(!custom)
+                    setErr(null)
                   }}
                 >
-                  <RefreshCw aria-hidden />
+                  <PencilLine aria-hidden /> {custom ? 'Generated codes' : 'Choose my own'}
                 </Button>
-              </div>
-              <div className="flex flex-col gap-1">
-                <span className="text-[12.5px] font-medium text-ink-2">Passcode</span>
-                <span className="rounded-[14px] bg-mist px-4 py-2.5 font-mono text-[16px] font-medium tracking-[0.06em]" translate="no">
-                  {displayPasscode(newKey)}
-                </span>
               </div>
             </div>
           ) : (

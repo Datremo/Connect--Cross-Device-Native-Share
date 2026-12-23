@@ -1,8 +1,11 @@
-import { nameClipboardFile } from './ingest'
+import { objectUrlFor, revokeObjectUrl } from '../util/objectUrls'
+import { pickClipboard } from './ingest'
 
 export interface ClipboardRead {
   text?: string
   files: File[]
+  /** photos of copied web content, still to be fetched (see resolvePhotos) */
+  photos?: string[]
 }
 
 export const canReadClipboard = (): boolean =>
@@ -17,21 +20,20 @@ export async function readClipboard(): Promise<ClipboardRead> {
   if (!clip) throw new ClipboardUnavailableError()
   if (typeof clip.read === 'function') {
     try {
-      const items = await clip.read()
       const files: File[] = []
-      let text: string | undefined
-      for (const item of items) {
+      let plain = ''
+      let html = ''
+      // one format that can't be read (common right after copying) must not lose the others
+      const get = (item: ClipboardItem, type: string) => (item.types.includes(type) ? item.getType(type).catch(() => null) : Promise.resolve(null))
+      for (const item of await clip.read()) {
         const img = item.types.find((t) => t.startsWith('image/'))
-        if (img) {
-          const blob = await item.getType(img)
-          files.push(nameClipboardFile(new File([blob], 'image.png', { type: img })))
-          continue
-        }
-        if (item.types.includes('text/plain') && text === undefined) {
-          text = await (await item.getType('text/plain')).text()
-        }
+        const [blob, p, h] = await Promise.all([img ? get(item, img) : null, get(item, 'text/plain'), get(item, 'text/html')])
+        if (blob?.size) files.push(new File([blob], 'image.png', { type: img! }))
+        if (p && !plain) plain = await p.text()
+        if (h && !html) html = await h.text()
       }
-      if (files.length || text) return { files, text }
+      const r = pickClipboard(files, plain, html)
+      if (r.files.length || r.text || r.photos?.length) return { files: r.files, text: r.text, photos: r.photos }
     } catch (e) {
       if (e instanceof DOMException && e.name === 'NotAllowedError' && typeof clip.readText !== 'function') throw e
       // Firefox / older engines: read() unsupported for some types → try text
@@ -99,6 +101,7 @@ export async function clipFingerprint(r: ClipboardRead): Promise<string | null> 
     const parts = await Promise.all(r.files.map((f) => (f.type.startsWith('image/') ? imageFingerprint(f) : Promise.resolve(`f:${f.type}:${f.size}`))))
     return parts.join('|')
   }
+  if (r.photos?.length) return textFingerprint(r.photos.join('\n'))
   return r.text?.trim() ? textFingerprint(r.text) : null
 }
 
@@ -113,6 +116,11 @@ export const lastSeenClipboard = (): string | null => lastSeenClipboardHash
 export const setLastSeenClipboard = (fp: string | null): void => {
   lastSeenClipboardHash = fp
 }
+/** The user pasted this by hand: Auto-send must not post it again on the next focus. */
+export function noteClipboard(r: ClipboardRead): void {
+  void clipFingerprint(r).then((fp) => fp && setLastSeenClipboard(fp), () => undefined)
+}
+
 /** Text the user copied natively (Ctrl+C) from inside Connect: guarded like our own writes. */
 export function markCopiedText(text: string): void {
   if (text.trim()) void textFingerprint(text).then(markAppClipboard, () => undefined)
@@ -158,6 +166,7 @@ export function canWriteImage(): boolean {
 /** Browsers reliably accept only image/png on the clipboard; convert anything else. */
 async function toPng(blob: Blob): Promise<Blob> {
   if (blob.type === 'image/png') return blob
+  if (/svg/i.test(blob.type)) return svgToPng(blob)
   const bmp = await createImageBitmap(blob)
   try {
     const canvas = document.createElement('canvas')
@@ -170,11 +179,42 @@ async function toPng(blob: Blob): Promise<Blob> {
   }
 }
 
-export async function writeImage(blob: Blob): Promise<void> {
-  const fp = imageFingerprint(blob)
+/** createImageBitmap can't decode SVG: draw it through an <img> (scripts never run there). */
+async function svgToPng(blob: Blob): Promise<Blob> {
+  const url = objectUrlFor('clipboard:svg', blob)
+  try {
+    const img = new Image()
+    img.src = url
+    await img.decode()
+    const canvas = document.createElement('canvas')
+    const k = Math.max(1, 1024 / Math.max(img.naturalWidth || 1024, img.naturalHeight || 1024))
+    canvas.width = Math.round((img.naturalWidth || 1024) * k)
+    canvas.height = Math.round((img.naturalHeight || 1024) * k)
+    canvas.getContext('2d')?.drawImage(img, 0, 0, canvas.width, canvas.height)
+    return await new Promise<Blob>((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), 'image/png'))
+  } finally {
+    revokeObjectUrl('clipboard:svg')
+  }
+}
+
+/**
+ * Puts an image on the OS clipboard. Takes a promise so the browser's write starts inside
+ * the click: loading a photo from the encrypted copy (or another device) first could
+ * outlast the few seconds a click counts for, and the copy would be refused.
+ */
+export async function writeImage(source: Blob | Promise<Blob>): Promise<void> {
+  const src = Promise.resolve(source)
+  const fp = src.then(imageFingerprint)
   fp.catch(() => undefined)
-  // Passing a Promise keeps Safari's user-activation window open during conversion.
-  await navigator.clipboard.write([new ClipboardItem({ 'image/png': toPng(blob) })])
+  const png = src.then(toPng)
+  png.catch(() => undefined)
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
+  } catch (e) {
+    // older engines only accept a finished Blob
+    if (!(e instanceof TypeError)) throw e
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': await png })])
+  }
   markAppClipboard(await fp)
 }
 
