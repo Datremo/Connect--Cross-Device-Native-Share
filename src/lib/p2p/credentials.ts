@@ -240,6 +240,11 @@ function storeTabSessions(t: TabSessions): void {
   }
 }
 
+/** A new tab starts from the sessions this device remembers, like a refreshed one. */
+export function seedTabSessions(list: StoredSession[], active: string): void {
+  storeTabSessions({ list: list.slice(-MAX_SESSIONS), active })
+}
+
 /** Adds (or updates) an open session; keeps its local label. */
 export function saveTabSession(s: Credentials): void {
   const t = loadTabSessions()

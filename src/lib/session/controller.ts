@@ -10,6 +10,10 @@ import {
   REQUEST_TIMEOUT_MS,
   hasTurn,
   isLiveSize,
+  KEEP_FREE,
+  KEEP_SENT_MAX,
+  PACK_FILES,
+  STREAM_MIN,
 } from '../config'
 import {
   generatePasscode,
@@ -23,6 +27,7 @@ import {
   type Credentials,
 } from '../p2p/credentials'
 import { forgetDevice, rememberDevice } from '../p2p/resume'
+import { FolderZip } from '../transfers/folderZip'
 import { BUILD, NEWER_BUILD_EVENT } from '../util/build'
 import { detectDevice, loadNickname, saveNickname, type DeviceInfo } from '../p2p/device'
 import { startEndBeacon, startOldRoomGuard, stopEndBeacon } from '../p2p/endBeacon'
@@ -268,6 +273,8 @@ interface FileRec {
   chunkSize: number
   /** Complete plaintext (original File for local items, or assembled). */
   blob: Blob | null
+  /** a folder this device sends as one ZIP: its bytes are made on demand */
+  zip: FolderZip | null
   /** In-flight plaintext parts by chunk index (until assembly). */
   parts: (Blob | undefined)[] | null
   /** Chunk indexes durably persisted (encrypted) in the ChunkStore. */
@@ -543,6 +550,9 @@ export class SessionController extends Emitter {
   private viaLink: boolean
   private removed = false
   private rekeying = false
+  private tabs: BroadcastChannel | null = null
+  /** bytes of our own originals copied into the cache */
+  private keptBytes = 0
   /** the previous cache while it is copied into the new one after new codes */
   private oldCache: SessionCache | null = null
   private deleted = new Set<string>()
@@ -710,6 +720,8 @@ export class SessionController extends Emitter {
 
     this.scheduleSave()
     this.rememberCodes()
+    this.listenTabs()
+    keepStorage()
 
     window.addEventListener('online', this.onOnline)
     window.addEventListener('offline', this.onOffline)
@@ -739,12 +751,37 @@ export class SessionController extends Emitter {
     // restored complete items make this device a holder at once; wanted fetches resume when peers appear
   }
 
-  /** Keeps this session for a refresh and for the installed app (`installing`: being installed from this tab right now). */
-  rememberCodes(installing = false): void {
+  /**
+   * Several tabs of this browser can have the session open, and any of them would sign the
+   * device in again. So leaving, wiping or moving to new codes in one applies to all.
+   */
+  private listenTabs(): void {
+    if (typeof BroadcastChannel !== 'function') return
+    this.tabs = new BroadcastChannel(TABS_CHANNEL)
+    this.tabs.onmessage = (e: MessageEvent<TabNote & { room: string }>) => {
+      const m = e.data
+      if (this.disposed || m?.room !== this.room) return
+      if (m.how === 'leave') void this.leave(undefined, true)
+      else if (m.how === 'wipe') void this.sayGoodbye().then(() => this.teardown(null))
+      else if (m.how === 'rekey') void this.rekey(m.next, 'you')
+    }
+  }
+
+  private tellTabs(note: TabNote, room = this.room): void {
+    try {
+      this.tabs?.postMessage({ ...note, room })
+    } catch {
+      /* channel closed */
+    }
+  }
+
+  /** Keeps this session on this device: for a refresh, and for the next visit until it is left. */
+  rememberCodes(): void {
     if (this.disposed) return
     const creds = { room: this.room, key: this.passcode, ...(this.viaLink ? { viaLink: true } : {}) }
     saveTabSession(creds)
-    void rememberDevice(creds, installing)
+    // a mistyped or finished session must not come back on every visit: only once a device answered
+    if (!this.joining) void rememberDevice(creds)
   }
 
   /** Auto-send and auto-copy may follow this device's saved preference in this session. */
@@ -764,6 +801,7 @@ export class SessionController extends Emitter {
   /** A device answered: the session exists. */
   private foundSession(epoch: string, since: number, host: string | null): void {
     this.joining = null
+    this.rememberCodes()
     // two devices that both only joined: nobody started it, so the one whose epoch stays is the host
     if (!host && !this.host && epoch !== this.epoch && !this.yieldsTo(epoch, since)) {
       this.createdAt = Date.now()
@@ -779,6 +817,7 @@ export class SessionController extends Emitter {
   openAnyway(): void {
     if (!this.joining || this.disposed) return
     this.joining = null
+    this.rememberCodes()
     this.createdAt = Date.now()
     void this.claimHost(1)
     this.scheduleSave()
@@ -936,8 +975,8 @@ export class SessionController extends Emitter {
     if (this.peers.size) this.sendTo(null, { t: 'bg', hidden })
     if (hidden) {
       this.hiddenSince = Date.now()
-      // the installed app's 24 h "stay signed in" window counts from last use
-      void rememberDevice({ room: this.room, key: this.passcode, viaLink: this.viaLink })
+      // staying signed in counts from last use
+      if (!this.joining) void rememberDevice({ room: this.room, key: this.passcode, viaLink: this.viaLink })
       return
     }
     this.lastVisibleAt = Date.now()
@@ -1357,7 +1396,7 @@ export class SessionController extends Emitter {
   /** Reloading now would lose something: a transfer in progress, or a large original only this tab holds. */
   get holdsUnsaved(): boolean {
     if (this.activeTransfers() > 0) return true
-    for (const rec of this.items.values()) for (const f of rec.files) if (f.blob && isLiveSize(f.entry.size)) return true
+    for (const rec of this.items.values()) for (const f of rec.files) if ((f.blob || f.zip) && isLiveSize(f.entry.size)) return true
     return false
   }
 
@@ -1461,6 +1500,7 @@ export class SessionController extends Emitter {
     const oldKey = this._passcode
     const session = { host: this.selfUserId!, epoch: this.epoch!, since: this.createdAt, hostAt: this.hostAt, endHash: this.endHash }
     await this.rekey(next, 'you', label)
+    this.tellTabs({ how: 'rekey', next }, oldRoom)
     // the old room keeps answering: the removed device is told to wipe, a member gets the new codes
     startOldRoomGuard(oldRoom, oldKey, userId, members, next, session)
     return true
@@ -1781,7 +1821,7 @@ export class SessionController extends Emitter {
 
   /* ---------------------------- items ---------------------------- */
 
-  private makeRec(meta: ItemMeta, sources: Blob[] | null): ItemRec {
+  private makeRec(meta: ItemMeta, sources: Blob[] | null, zip: FolderZip | null = null): ItemRec {
     return {
       meta,
       wanted: false,
@@ -1794,7 +1834,7 @@ export class SessionController extends Emitter {
       receipts: new Map(),
       files: meta.files.map((entry, idx) => {
         const src = sources?.[idx] ?? null
-        const all = src ? new Set(Array.from({ length: entry.chunks }, (_, i) => i)) : new Set<number>()
+        const all = src || zip ? new Set(Array.from({ length: entry.chunks }, (_, i) => i)) : new Set<number>()
         return {
           key: fileKey(meta.id, idx),
           itemId: meta.id,
@@ -1802,10 +1842,11 @@ export class SessionController extends Emitter {
           entry,
           chunkSize: meta.chunkSize,
           blob: src,
+          zip,
           parts: null,
           stored: new Set<number>(),
           got: all,
-          complete: !!src,
+          complete: !!src || !!zip,
           fetching: null,
           stalled: false,
           error: null,
@@ -1841,6 +1882,7 @@ export class SessionController extends Emitter {
     revokeObjectUrl(rec.meta.id, true)
     for (const f of rec.files) {
       f.blob = null
+      f.zip = null
       f.parts = null
     }
     void this.cache?.deleteItem(rec.meta)
@@ -1904,9 +1946,9 @@ export class SessionController extends Emitter {
     if (any) this.scheduleSave()
   }
 
-  private publishLocal(meta: ItemMeta, sources: Blob[]): void {
+  private publishLocal(meta: ItemMeta, sources: Blob[], zip: FolderZip | null = null): void {
     if (!this.canSend) throw new Error(this.disposed ? 'This session has ended.' : 'Still starting up. Try again in a moment.')
-    const rec = this.makeRec(meta, sources)
+    const rec = this.makeRec(meta, sources, zip)
     this.items.set(meta.id, rec)
     void this.cache?.putItem(meta)
     // alone for a moment (the others are reconnecting): kept here and sent in hello on their return
@@ -1939,6 +1981,8 @@ export class SessionController extends Emitter {
 
   sendFolder(folder: IngestedFolder): void {
     if (!folder.files.length) return
+    const total = folder.files.reduce((n, f) => n + f.file.size, 0)
+    if (total >= STREAM_MIN || folder.files.length > PACK_FILES) return this.sendPacked(folder)
     const sorted = [...folder.files].sort((a, b) => a.path.localeCompare(b.path))
     const entries: FileEntry[] = sorted.map(({ path, file }) => ({
       path,
@@ -1948,6 +1992,29 @@ export class SessionController extends Emitter {
       chunks: chunkCount(file.size),
     }))
     this.publishLocal(this.newMeta('folder', entries, { name: folder.name }), sorted.map((s) => s.file))
+  }
+
+  /**
+   * A big folder: one ZIP, made while it is sent. It streams from disk to disk like any
+   * large file, instead of thousands of files going through both browsers' storage.
+   */
+  private sendPacked(folder: IngestedFolder): void {
+    const skipped: string[] = []
+    let t: ReturnType<typeof setTimeout> | undefined
+    const zip = new FolderZip(
+      folder.files.map((f) => ({ path: `${folder.name}/${f.path}`, file: f.file })),
+      (path) => {
+        skipped.push(path)
+        clearTimeout(t)
+        t = setTimeout(() => {
+          const names = skipped.slice(0, 3).join(', ')
+          this.emitEvent({ type: 'error', message: `Left out ${skipped.length} file${skipped.length > 1 ? 's' : ''} that couldn’t be read (open in another app, or changed): ${names}${skipped.length > 3 ? '…' : ''}` })
+        }, 1_500)
+      },
+    )
+    const name = `${folder.name}.zip`
+    const entry: FileEntry = { path: name, name, size: zip.size, type: 'application/zip', chunks: chunkCount(zip.size) }
+    this.publishLocal(this.newMeta('file', [entry], { packed: zip.fileCount }), [], zip)
   }
 
   deleteItem(id: string): void {
@@ -1962,12 +2029,15 @@ export class SessionController extends Emitter {
     const cache = this.cache
     if (!cache) return
     for (const f of rec.files) {
-      const blob = f.blob
       // large originals are served straight from the native File: never copied into OPFS
-      if (!blob || isLiveSize(f.entry.size)) continue
+      if ((!f.blob && !f.zip) || isLiveSize(f.entry.size)) continue
+      // sending must never fill the browser's storage: past the limit an item is simply not kept for a refresh
+      if (this.keptBytes + f.entry.size > KEEP_SENT_MAX || !(await hasStorageFor(f.entry.size))) continue
+      this.keptBytes += f.entry.size
       for (let i = 0; i < f.entry.chunks; i++) {
         if (this.disposed || !this.items.has(rec.meta.id) || cache.persistence === 'memory') return
-        const buf = await blob.slice(i * f.chunkSize, Math.min(f.entry.size, (i + 1) * f.chunkSize)).arrayBuffer()
+        const buf = await this.readChunk(f, i).catch(() => null)
+        if (!buf) break
         if (await cache.putChunk(f.key, i, buf)) f.stored.add(i)
       }
     }
@@ -2268,6 +2338,12 @@ export class SessionController extends Emitter {
       chunkBytes: (i) => expectedChunkBytes(f, i),
       read: async (first, count) => {
         const sizes = Array.from({ length: count }, (_, k) => expectedChunkBytes(f, first + k))
+        if (f.zip) {
+          const from = first * f.chunkSize
+          const all = await f.zip.read(from, from + sizes.reduce((a, b) => a + b, 0))
+          let off = 0
+          return sizes.map((len) => all.subarray(off, (off += len)))
+        }
         if (f.blob) {
           // one read for the whole block, split into chunk views
           const from = first * f.chunkSize
@@ -2510,7 +2586,7 @@ export class SessionController extends Emitter {
         b.push(part)
         continue
       }
-      const buf = await this.readStored(f.key, i)
+      const buf = f.zip ? await this.readChunk(f, i) : await this.readStored(f.key, i)
       if (!buf) {
         f.got.delete(i)
         f.stored.delete(i)
@@ -2545,6 +2621,7 @@ export class SessionController extends Emitter {
 
   private async readChunk(f: FileRec, i: number): Promise<ArrayBuffer | null> {
     if (f.blob) return f.blob.slice(i * f.chunkSize, Math.min(f.entry.size, (i + 1) * f.chunkSize)).arrayBuffer()
+    if (f.zip) return (await f.zip.read(i * f.chunkSize, Math.min(f.entry.size, (i + 1) * f.chunkSize))).buffer
     const part = f.parts?.[i]
     if (part) return part.arrayBuffer()
     if (f.stored.has(i)) return await this.readStored(f.key, i)
@@ -2684,6 +2761,7 @@ export class SessionController extends Emitter {
 
   /** End for me: disconnect and wipe this device only; the session continues for the others. */
   async leaveAndWipe(handTo?: string): Promise<void> {
+    this.tellTabs({ how: 'wipe' })
     await this.passHostOnExit(handTo)
     await this.sayGoodbye()
     await this.teardown(null)
@@ -2694,8 +2772,9 @@ export class SessionController extends Emitter {
    * encrypted local copy, so joining again with the same codes restores every item.
    * Nothing is broadcast except a goodbye; the other devices keep going.
    */
-  async leave(handTo?: string): Promise<void> {
+  async leave(handTo?: string, fromOtherTab = false): Promise<void> {
     if (this.disposed) return
+    if (!fromOtherTab) this.tellTabs({ how: 'leave' })
     // Leave keeps the copy and may rejoin, but it can be gone for good: hand the role on only
     // when asked to (the UI asks the host), so a host coming back keeps it
     if (handTo) await this.passHostOnExit(handTo)
@@ -2710,6 +2789,7 @@ export class SessionController extends Emitter {
     await this.disconnect()
     for (const rec of this.items.values()) for (const f of rec.files) {
       f.blob = null
+      f.zip = null
       f.parts = null
     }
     revokeObjectUrlsFor(this.items.keys())
@@ -2733,6 +2813,9 @@ export class SessionController extends Emitter {
 
   /** Stops the heartbeat, releases the Web Lock and drops window listeners. */
   private stopBackground(): void {
+    // after the note about leaving, if any, went out
+    this.tabs?.close()
+    this.tabs = null
     for (const t of this.timers.splice(0)) clearInterval(t)
     this.stopHeartbeat?.()
     this.stopHeartbeat = null
@@ -2766,6 +2849,7 @@ export class SessionController extends Emitter {
     // wipe in-memory state
     for (const rec of this.items.values()) for (const f of rec.files) {
       f.blob = null
+      f.zip = null
       f.parts = null
     }
     revokeObjectUrlsFor(this.items.keys())
@@ -2951,7 +3035,7 @@ export class SessionController extends Emitter {
       }
     }
     if (!issue && this.cache?.persistence === 'memory') {
-      issue = { kind: 'storage', message: 'Local storage is full or unavailable: this session will not survive a refresh.' }
+      issue = { kind: 'storage', message: 'This browser’s storage is full. Sending and saving still work, but don’t refresh this page: items here would be lost.' }
     }
 
     let status: ConnStatus = this.status
@@ -3068,6 +3152,20 @@ export class SessionController extends Emitter {
         })),
     }
   }
+}
+
+const TABS_CHANNEL = 'connect-tabs'
+type TabNote = { how: 'leave' } | { how: 'wipe' } | { how: 'rekey'; next: Credentials }
+
+/** Asks the browser not to clear this site's data when space runs low. Firefox would interrupt with a question, so it isn't asked there. */
+function keepStorage(): void {
+  if (!/firefox/i.test(navigator.userAgent)) void navigator.storage?.persist?.().catch(() => undefined)
+}
+
+/** Room for `bytes` in the browser's storage, with some left over. Unknown counts as yes: a failed write is handled. */
+async function hasStorageFor(bytes: number): Promise<boolean> {
+  const est = await navigator.storage?.estimate?.().catch(() => undefined)
+  return !est?.quota || est.quota - (est.usage ?? 0) - bytes > KEEP_FREE
 }
 
 const expired = (m: ItemMeta): boolean => !!m.expiresAt && m.expiresAt <= Date.now()

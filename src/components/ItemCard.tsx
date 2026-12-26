@@ -397,6 +397,7 @@ function Facts({ size, item }: { size: number; item: ItemView }) {
   return (
     <>
       {formatBytes(size)}
+      {item.meta.packed ? <span title="A folder, sent as one ZIP. Unzip it after saving."> · {pluralize(item.meta.packed, 'file')}</span> : null}
       {note && (
         <span className="text-[#7C87A1]" title="How the last download went">
           {' '}

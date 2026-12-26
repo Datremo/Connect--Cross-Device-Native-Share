@@ -29,6 +29,9 @@ export function setUpdateGuard(fn: () => UpdateGuard): void {
   guard = fn
 }
 
+/** The page is reloading into a new version: no "leave this page?" question. */
+export const updating = { now: false }
+
 export async function initAppUpdates(): Promise<void> {
   if (!('serviceWorker' in navigator)) return
   const loadedAt = Date.now()
@@ -47,6 +50,7 @@ export async function initAppUpdates(): Promise<void> {
   const apply = () => {
     if (applying) return
     applying = true
+    updating.now = true
     toast.loading('Updating Connect…', { id: 'app-update', duration: Infinity, description: undefined, action: undefined })
     void update(true)
     // the new version normally takes over within a second; never leave the page half updated

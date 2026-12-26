@@ -36,6 +36,8 @@ export interface ItemMeta {
   to?: string[]
   /** every device deletes it at this time (ms since epoch); absent = kept */
   expiresAt?: number
+  /** a big folder sent as one ZIP made on the fly: how many files are inside */
+  packed?: number
   /** items sent together in one go (photos, files) share this id, so the feed shows them as one album */
   group?: string
 }
@@ -136,6 +138,7 @@ export function isValidItemMeta(v: unknown): v is ItemMeta {
   if (m.to !== undefined && (!Array.isArray(m.to) || m.to.length > 16 || !m.to.every((u) => isStr(u, 256)))) return false
   if (m.expiresAt !== undefined && !isDate(m.expiresAt)) return false
   if (m.group !== undefined && !isStr(m.group, 64)) return false
+  if (m.packed !== undefined && !isNum(m.packed)) return false
   if (!Array.isArray(m.files) || m.files.length > MAX_FILES_PER_ITEM) return false
   let total = 0
   for (const f of m.files as unknown[]) {

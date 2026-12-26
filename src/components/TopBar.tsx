@@ -83,7 +83,7 @@ interface BarActions {
 
 const BarActionsContext = createContext<BarActions | null>(null)
 
-/** Leave (rejoin any time): disconnects this tab and keeps its encrypted copy. */
+/** Leave (rejoin any time): signs this device out and keeps its encrypted copy. */
 function useLeave(): () => void {
   return useContext(BarActionsContext)!.leave
 }
@@ -290,7 +290,7 @@ function DesktopBar({ onConfirm }: { onConfirm: (c: Confirm) => void }) {
           </Button>
         </Hint>
         <span className="mx-1 h-6 w-px bg-[#DFE6F7]" aria-hidden />
-        <Hint label="Disconnect this tab. Your items stay here; rejoin any time">
+        <Hint label="Sign this device out. Your items stay here; rejoin with the codes any time">
           <Button variant="outline" onClick={leave} className={cn('h-10 rounded-full px-4 text-[14px] font-semibold', softBtn)}>
             <LogOut aria-hidden className="text-[#56627E]" /> Leave
           </Button>

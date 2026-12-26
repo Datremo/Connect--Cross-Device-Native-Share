@@ -82,6 +82,8 @@ export class SessionCache {
       const key = await deriveCacheKey(passcode, row.salt)
       if (await checkVerifier(key, row.verifier)) {
         const cache = new SessionCache(tag, key, store)
+        // opened today: its 30 days start again
+        await db.put('sessions', { ...row, updatedAt: Date.now() }).catch(() => undefined)
         return { cache, restored: await cache.restore(row.state) }
       }
       if (!discard) throw new CacheMismatchError()

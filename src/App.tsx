@@ -10,12 +10,13 @@ import {
   normalizeRoom,
   parseJoinInput,
   setActiveTabSession,
+  seedTabSessions,
   setTabSessionLabel,
   type Credentials,
 } from './lib/p2p/credentials'
 import { SessionsContext, type OpenResult, type Sessions } from './components/sessions'
-import { isInstalledApp, recallDevice } from './lib/p2p/resume'
-import { setUpdateGuard } from './lib/util/appUpdate'
+import { hasRemembered, recallDevice } from './lib/p2p/resume'
+import { setUpdateGuard, updating } from './lib/util/appUpdate'
 import { consumeShareLaunch, takeSharedPayload, type SharedPayload } from './lib/transfers/shareTarget'
 import type { SessionController } from './lib/session/controller'
 import { SessionCache, CacheMismatchError } from './lib/storage/sessionCache'
@@ -85,14 +86,16 @@ export default function App() {
   const [retry, setRetry] = useState<Credentials | null>(null)
   const [sessionsEnded, setSessionsEnded] = useState(false)
   const booted = useRef(false)
+  /** the session to show is still opening: one that happens to be ready first must not flash */
+  const restoring = useRef(false)
   // read synchronously by open() / events; React state follows for rendering
   const list = useRef<SessionController[]>([])
   const activeRef = useRef<string | null>(null)
   const pending = useRef(new Set<string>())
   const fatal = secureContextProblem()
-  // A refresh (this tab's saved sessions) or the installed app relaunched by Android:
+  // A refresh (this tab's saved sessions) or a new visit to sessions this device is signed in to:
   // hold a restore screen instead of flashing the landing page while the session reopens.
-  const [resuming, setResuming] = useState(() => !fatal && (!!loadTabSession() || (!bootHash && isInstalledApp())))
+  const [resuming, setResuming] = useState(() => !fatal && (!!loadTabSession() || (!bootHash && hasRemembered())))
   const [resumeRoom] = useState(() => loadTabSession()?.room ?? null)
   const [shared, setShared] = useState<SharedPayload | null>(null)
 
@@ -102,6 +105,7 @@ export default function App() {
     activeRef.current = room
     setActive(room)
     setActiveTabSession(room)
+    c.rememberCodes() // the one used last opens first next time
     setUnread((u) => (u[room] ? { ...u, [room]: 0 } : u))
     // dev-only handle for end-to-end tests in the console; stripped from production builds
     if (import.meta.env.DEV) (window as unknown as { __connect?: SessionController }).__connect = c
@@ -146,7 +150,7 @@ export default function App() {
         await c.start({ discardMismatch, join })
         list.current = [...list.current, c]
         setSessions(list.current)
-        if (focus || !activeRef.current) switchTo(c.room)
+        if (focus || (!activeRef.current && !restoring.current)) switchTo(c.room)
         return { ok: true }
       } catch (e) {
         await c?.dispose().catch(() => undefined)
@@ -178,6 +182,7 @@ export default function App() {
 
   const rename = useCallback((room: string, label: string) => {
     setTabSessionLabel(room, label)
+    list.current.find((c) => c.room === room)?.rememberCodes()
     const l = label.trim().slice(0, 32)
     setLabels(({ [room]: _old, ...rest }) => (l ? { ...rest, [room]: l } : rest))
   }, [])
@@ -232,7 +237,8 @@ export default function App() {
   useEffect(() => {
     if (booted.current || fatal) return
     booted.current = true
-    void SessionCache.purgeExpired()
+    // later: opening a session renews its copy, and the start stays quick
+    setTimeout(() => void SessionCache.purgeExpired(), 10_000)
     if (bootShare) void takeSharedPayload().then((p) => p && setShared(p))
     // "Open with Connect" from the OS file manager (manifest file_handlers, installed app only)
     const lq = (window as unknown as { launchQueue?: { setConsumer: (fn: (p: { files?: FileSystemFileHandle[]; targetURL?: string }) => void) => void } }).launchQueue
@@ -243,43 +249,56 @@ export default function App() {
       if (!params.files?.length) return
       void Promise.all(params.files.map((h) => h.getFile())).then((files) => setShared({ files, text: '' }))
     })
-    const restore = async (saved: Credentials[]) => {
-      const [first, ...rest] = saved
-      // all at once: each unlocks its own cache and joins its own room in parallel
-      const shown = first ? start({ creds: first }) : null
-      for (const c of rest) void open(c, false, false)
-      await shown
+    /** Everything this device is signed in to; a join link comes first and on screen. */
+    const restore = async (saved: Credentials[], active: string | null) => {
+      if (bootHash) await start({ creds: bootHash, join: true })
+      const first = bootHash ? null : (saved.find((c) => c.room === active) ?? saved[0])
+      if (first) {
+        restoring.current = true
+        // all at once: each unlocks its own cache and joins its own room in parallel
+        for (const c of saved) if (c !== first) void open(c, false, false)
+        let r = await open(first)
+        if (!r.ok && r.error.kind === 'other') {
+          // storage or network not ready yet (phone just woke up): never a reason to ask for the codes
+          await new Promise((res) => setTimeout(res, 1_500))
+          r = await open(first)
+        }
+        restoring.current = false
+        if (!r.ok) {
+          // it can't open: show another one that did, else the lobby with the reason
+          const other = list.current[0]?.room
+          if (other) switchTo(other)
+          else setError(r.error)
+        }
+      } else for (const c of saved.filter((x) => x.room !== bootHash?.room).slice(-(MAX_SESSIONS - 1))) void open(c, false, false)
+      setResuming(false)
     }
     const t = loadTabSessions()
-    if (t.list.length) {
-      const first = t.list.find((c) => c.room === t.active) ?? t.list[0]!
-      const ordered = [first, ...t.list.filter((c) => c !== first)]
-      // with a #join link the saved sessions reopen in the background and the link comes on screen
-      queueMicrotask(() => void (bootHash ? Promise.all(ordered.map((c) => open(c, false, false))).then(() => start({ creds: bootHash!, join: true })) : restore(ordered)))
-    } else if (bootHash) {
-      queueMicrotask(() => void start({ creds: bootHash, join: true }))
-    } else if (isInstalledApp()) {
-      void recallDevice()
-        .then((saved) => (saved.length ? restore(saved) : setResuming(false)))
-        .catch(() => setResuming(false))
-    }
-  }, [start, open, fatal])
+    if (t.list.length) queueMicrotask(() => void restore(t.list, t.active))
+    else
+      void recallDevice().then((saved) => {
+        const last = saved[saved.length - 1]?.room ?? null
+        if (last) {
+          // leave a place for a join link: a tab holds MAX_SESSIONS
+          seedTabSessions(bootHash ? saved.filter((c) => c.room !== bootHash.room).slice(-(MAX_SESSIONS - 1)) : saved, last)
+          setLabels(Object.fromEntries(saved.flatMap((c) => (c.label ? [[c.room, c.label]] : []))))
+        }
+        return restore(saved, last)
+      })
+  }, [start, open, switchTo, fatal])
 
-  // Installing the app from this tab opens a window that knows nothing of the open sessions
-  // (or turns this very tab into one): hand them over, so it doesn't start signed out.
   useEffect(() => {
-    const handOver = () => list.current.forEach((c) => c.rememberCodes(true))
-    const standalone = matchMedia('(display-mode: standalone)')
-    const onMode = () => standalone.matches && handOver()
-    window.addEventListener('appinstalled', handOver)
-    standalone.addEventListener('change', onMode)
+    // closing or refreshing now would cut off a transfer or lose a large original: the browser asks first
+    const onLeave = (e: BeforeUnloadEvent) => {
+      if (!updating.now && list.current.some((c) => c.holdsUnsaved)) e.preventDefault()
+    }
+    window.addEventListener('beforeunload', onLeave)
     setUpdateGuard(() => ({
       hasSession: list.current.length > 0,
       busy: pending.current.size > 0 || list.current.some((c) => c.holdsUnsaved) || !!(document.getElementById('composer') as HTMLTextAreaElement | null)?.value.trim(),
     }))
     return () => {
-      window.removeEventListener('appinstalled', handOver)
-      standalone.removeEventListener('change', onMode)
+      window.removeEventListener('beforeunload', onLeave)
     }
   }, [])
 

@@ -2,12 +2,20 @@ import { useCallback } from 'react'
 import { toast } from 'sonner'
 import { useController } from '../lib/session/store'
 import { parseJoinInput } from '../lib/p2p/credentials'
-import { isEmptyIngest, resolvePhotos, type Ingested } from '../lib/transfers/ingest'
+import { isEmptyIngest, resolvePhotos, skippable, type Ingested, type IngestedFolder, type SkipOffer } from '../lib/transfers/ingest'
 
 /** Asks the card for `itemId` to flash and scroll into view (ItemCard listens). */
 export const PULSE_EVENT = 'connect:pulse'
 export function pulseItem(itemId: string): void {
   window.dispatchEvent(new CustomEvent<string>(PULSE_EVENT, { detail: itemId }))
+}
+
+/** Asks (FolderPrompt) whether to leave out folders like node_modules before sending. */
+export const FOLDER_ASK_EVENT = 'connect:folder-ask'
+export interface FolderAsk {
+  folder: IngestedFolder
+  offer: SkipOffer
+  send: (f: IngestedFolder) => void
 }
 
 export interface DispatchOptions {
@@ -54,7 +62,24 @@ export function useDispatchIngest(): (ing: Ingested, opts?: DispatchOptions) => 
           } else c.sendText(ing.text)
         }
         if (ing.files.length) c.sendFiles(ing.files)
-        for (const folder of ing.folders) c.sendFolder(folder)
+        for (const folder of ing.folders) {
+          const offer = skippable(folder)
+          if (!offer) c.sendFolder(folder)
+          else {
+            const detail: FolderAsk = {
+              folder,
+              offer,
+              send: (f) => {
+                try {
+                  c.sendFolder(f)
+                } catch (e) {
+                  toast.error(e instanceof Error ? e.message : 'Couldn’t send that folder. Try again.')
+                }
+              },
+            }
+            window.dispatchEvent(new CustomEvent<FolderAsk>(FOLDER_ASK_EVENT, { detail }))
+          }
+        }
       } catch (e) {
         toast.error(e instanceof Error ? e.message : 'Couldn’t send that. Try again.')
       }

@@ -1,4 +1,5 @@
 import { chunkDigest } from '../transfers/integrity'
+import { codecSupported, deflate, inflate } from './codec'
 
 /**
  * Bulk fast lane: a dedicated binary RTCDataChannel for file bytes.
@@ -25,7 +26,7 @@ import { chunkDigest } from '../transfers/integrity'
  * stays bounded at about one window even when the disk is slower than the network.
  *
  * Wire format (little overhead, no JSON or Base64 per chunk):
- *   data frame: u8 kind=1 | u8 flags (bit0: last frame of chunk) | u16 frame# | u32 tid | u32 chunk | payload
+ *   data frame: u8 kind=1 | u8 flags (bit0: last frame of chunk, bit1: chunk is deflated) | u16 frame# | u32 tid | u32 chunk | payload
  *   ctl frame : u8 kind=2 | 3 bytes 0 | UTF-8 JSON (hi / open / credit / end / err / cancel)
  */
 
@@ -36,6 +37,10 @@ const HEADER = 12
 const KIND_DATA = 1
 const KIND_CTL = 2
 const FLAG_LAST = 1
+const FLAG_DEFLATED = 2
+/** After this many chunks in a row that don't shrink, only every PROBE-th one is tried. */
+const INCOMPRESSIBLE_AFTER = 4
+const PROBE = 32
 
 /**
  * Sender pauses at this many queued bytes… (Chrome refuses sends past 16 MiB queued.) A
@@ -118,7 +123,8 @@ export const EDGE_LANE: Omit<LaneSpec, 'maxMessage'> = {
 }
 
 type Ctl =
-  | { op: 'hi'; v: number }
+  /** `z`: can inflate, so chunks to this side may be deflated */
+  | { op: 'hi'; v: number; z?: boolean }
   | { op: 'open'; tid: number; key: string; start: number; window: number }
   | { op: 'credit'; tid: number; limit: number }
   | { op: 'end'; tid: number; root: string }
@@ -174,6 +180,8 @@ interface Incoming {
 
 class Link {
   ready = false
+  /** the other side can inflate */
+  inflates = false
   hello: ReturnType<typeof setInterval> | null = null
   readonly out = new Map<number, Outgoing>()
   readonly inc = new Map<number, Incoming>()
@@ -396,20 +404,26 @@ export class BulkHub {
     st.off += payload.byteLength
     st.frame++
     if (!(flags & FLAG_LAST)) return
-    if (st.off !== st.buf.byteLength) {
+    const size = st.buf.byteLength
+    const deflated = (flags & FLAG_DEFLATED) !== 0
+    if (!deflated && st.off !== size) {
       this.fail(link, st, new BulkError('A piece arrived with the wrong size'), true, tid)
       return
     }
-    const buf = st.buf
+    // inflating starts at once (in a worker); the consumer still gets chunks strictly in order
+    const ready: Uint8Array<ArrayBuffer> | Promise<Uint8Array<ArrayBuffer>> = deflated ? inflate(st.buf.subarray(0, st.off), size) : st.buf
+    if (ready instanceof Promise) ready.catch(() => undefined)
     const i = st.next++
     st.buf = null
     st.frame = 0
     // network intake never waits for the disk: whole chunks queue behind the consumer
     st.chain = st.chain.then(async () => {
       if (st.settled) return
+      const buf = await ready
+      if (st.settled) return
       await o.consume(i, buf)
       st.consumedChunks++
-      st.consumedBytes += buf.byteLength
+      st.consumedBytes += size
       st.last = Date.now()
       if (st.consumedBytes - st.creditedAt >= link.spec.creditStep) {
         st.creditedAt = st.consumedBytes
@@ -450,14 +464,26 @@ export class BulkHub {
       const hashing: Promise<void>[] = []
       // read-ahead in large blocks: disk reads overlap with transmission
       const per = Math.max(1, Math.floor(READ_BLOCK / Math.max(1, src.chunkBytes(0))))
-      const ahead: { first: number; p: Promise<Uint8Array<ArrayBuffer>[]> }[] = []
+      const ahead: { first: number; p: Promise<Uint8Array<ArrayBuffer>[]>; packed: Promise<(Promise<Uint8Array<ArrayBuffer> | null> | null)[]> }[] = []
+      // compression runs ahead with the reads, and backs off on data that doesn't shrink
+      const squeeze = link.inflates && codecSupported()
+      let misses = 0
+      const pack = (i: number, b: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer> | null> | null => {
+        if (!squeeze || (misses >= INCOMPRESSIBLE_AFTER && i % PROBE !== 0)) return null
+        return deflate(b).then((z) => {
+          misses = z ? 0 : misses + 1
+          return z
+        })
+      }
       let nextRead = start
       const fill = () => {
         while (ahead.length < PREFETCH_BLOCKS && nextRead < n) {
           const count = Math.min(per, n - nextRead)
           const p = src.read(nextRead, count)
-          p.catch(() => undefined)
-          ahead.push({ first: nextRead, p })
+          const first = nextRead
+          const packed = p.then((bufs) => bufs.map((b, k) => pack(first + k, b)))
+          packed.catch(() => undefined)
+          ahead.push({ first, p, packed })
           nextRead += count
         }
       }
@@ -465,6 +491,7 @@ export class BulkHub {
       while (ahead.length) {
         const block = ahead.shift()!
         const bufs = await block.p
+        const packed = await block.packed
         fill()
         for (let k = 0; k < bufs.length; k++) {
           if (st.cancelled) return
@@ -472,22 +499,24 @@ export class BulkHub {
           const bytes = bufs[k]!
           if (bytes.byteLength !== src.chunkBytes(i)) throw new Error('read size mismatch')
           hashing.push(chunkDigest(bytes).then((d) => void (fresh[i] = d)))
+          const small = await packed[k]
+          const wire = small ?? bytes
           let frameNo = 0
-          for (let off = 0; off < bytes.byteLength || (off === 0 && bytes.byteLength === 0); off += link.frame) {
+          for (let off = 0; off < wire.byteLength || (off === 0 && wire.byteLength === 0); off += link.frame) {
             await this.room(link, st)
-            const end = Math.min(bytes.byteLength, off + link.frame)
+            const end = Math.min(wire.byteLength, off + link.frame)
             const frame = new Uint8Array(HEADER + (end - off))
             const v = new DataView(frame.buffer)
             v.setUint8(0, KIND_DATA)
-            v.setUint8(1, end === bytes.byteLength ? FLAG_LAST : 0)
+            v.setUint8(1, (end === wire.byteLength ? FLAG_LAST : 0) | (small ? FLAG_DEFLATED : 0))
             v.setUint16(2, frameNo++)
             v.setUint32(4, tid)
             v.setUint32(8, i)
-            frame.set(bytes.subarray(off, end), HEADER)
+            frame.set(wire.subarray(off, end), HEADER)
             link.dc.send(frame)
-            st.sent += end - off
-            if (bytes.byteLength === 0) break
+            if (wire.byteLength === 0) break
           }
+          st.sent += bytes.byteLength // credits count real bytes: that is what the receiver holds
           src.onSent?.(bytes.byteLength)
         }
       }
@@ -534,7 +563,7 @@ export class BulkHub {
         link.hello = null
         return
       }
-      this.sendCtl(link, { op: 'hi', v: PROTOCOL })
+      this.sendCtl(link, { op: 'hi', v: PROTOCOL, z: codecSupported() })
     }
     hi()
     link.hello = setInterval(hi, HELLO_EVERY_MS)
@@ -572,10 +601,11 @@ export class BulkHub {
       case 'hi': {
         if (msg.v !== PROTOCOL) return
         const first = !link.ready
+        link.inflates = msg.z === true
         link.ready = true
         if (link.hello) clearInterval(link.hello)
         link.hello = null
-        if (first) this.sendCtl(link, { op: 'hi', v: PROTOCOL })
+        if (first) this.sendCtl(link, { op: 'hi', v: PROTOCOL, z: codecSupported() })
         for (const w of [...(this.readyWaiters.get(link.peerId) ?? [])]) w()
         return
       }

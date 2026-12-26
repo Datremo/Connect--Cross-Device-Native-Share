@@ -16,6 +16,12 @@ export const AUTO_FETCH_MAX = 16 * 1024 * 1024
  */
 export const STREAM_MIN = 64 * 1024 * 1024
 export const isLiveSize = (bytes: number): boolean => bytes >= STREAM_MIN
+/** A folder at or above STREAM_MIN, or with more files than this, is sent as one ZIP made on the fly. */
+export const PACK_FILES = 2_000
+/** Originals this device sent are copied into its encrypted cache (for a refresh) up to this much per session. */
+export const KEEP_SENT_MAX = 512 * 1024 * 1024
+/** …and only while the browser would still have this much storage left. */
+export const KEEP_FREE = 256 * 1024 * 1024
 /** Text up to this many bytes travels inline in the item; larger text becomes a .txt file. */
 export const INLINE_TEXT_MAX = 256 * 1024
 /** Received chunks are folded into a composite Blob every this many bytes. */
@@ -23,10 +29,13 @@ export const BLOB_BATCH = 8 * 1024 * 1024
 
 export const REQUEST_TIMEOUT_MS = 45_000
 export const PING_INTERVAL_MS = 15_000
-/** Abandoned (never-ended) local caches are purged after this. */
-export const CACHE_TTL_MS = 24 * 60 * 60 * 1000
-/** How long an ended epoch id is remembered to wipe stale devices that reappear. */
-export const ENDED_TTL_MS = 7 * 24 * 60 * 60 * 1000
+/**
+ * A session a device joined stays on it (signed in, with its encrypted copy) until this long
+ * after it was last open there. Leave, End for me and End & wipe remove it at once.
+ */
+export const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000
+/** Longer than any copy can live. How long an ended epoch id is remembered to wipe stale devices that reappear. */
+export const ENDED_TTL_MS = 45 * 24 * 60 * 60 * 1000
 export const PBKDF2_ITERATIONS = 600_000
 
 const list = (v: string | undefined): string[] =>

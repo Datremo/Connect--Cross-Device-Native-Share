@@ -13,6 +13,7 @@ import { Feed } from './Feed'
 import { Button } from './ui/button'
 import { ConsequenceList } from './kit'
 import { useDispatchIngest } from './dispatch'
+import { FolderPrompt } from './FolderPrompt'
 import { JoinGate } from './JoinGate'
 import { SessionUiContext, type PreviewTarget, type SessionUi } from './sessionUi'
 import { useSessions } from './sessions'
@@ -200,9 +201,14 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
       setDragging(false)
       if (!canSend) return lockedToast()
       const read = snapshotDrop(e.dataTransfer) // must run synchronously in the event
+      const slow = setTimeout(() => toast.loading('Reading the folder…', { id: 'reading' }), 500)
       void read()
         .then((ing) => !isEmptyIngest(ing) && dispatch(ing))
         .catch(() => toast.error('Couldn’t read the dropped items. Try the Files button.'))
+        .finally(() => {
+          clearTimeout(slow)
+          toast.dismiss('reading')
+        })
     }
     // the pointer never moves during a drag: if it does, any drag is over (dragend is lost when
     // the dragged card re-renders, and a drop outside the window leaves the overlay up)
@@ -328,6 +334,7 @@ function SessionShell({ onExit, shared, onSharedSent }: Omit<ViewProps, 'control
           )}
         </AnimatePresence>
 
+        <FolderPrompt />
         <Suspense fallback={null}>
           {preview && <Lightbox target={preview} onClose={() => setPreview(null)} />}
           {reading && <TextViewerModal key={reading} itemId={reading} onClose={() => setReading(null)} />}
@@ -371,7 +378,7 @@ function EndedScreen({ by, removed, onExit }: { by: string | null; removed: bool
               : `${by ?? 'Another device'} ended it on every connected device.`}
         </p>
         <div className="mt-6">
-          <ConsequenceList tone="live" items={['Peer connections closed', 'Memory and previews released', 'Encrypted local copy deleted', 'Codes cleared from this tab']} />
+          <ConsequenceList tone="live" items={['Peer connections closed', 'Memory and previews released', 'Encrypted local copy deleted', 'Codes forgotten on this device']} />
         </div>
         <Button size="lg" className="mt-7 h-[54px] w-full rounded-[16px] text-[16px] font-semibold" onClick={onExit}>
           <img src="/assets/connect-logo.webp" alt="" width={22} height={22} className="size-[22px] rounded-[6px]" /> {others ? 'Back to your other sessions' : 'Start or join a session'}

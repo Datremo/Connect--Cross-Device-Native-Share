@@ -1,39 +1,46 @@
 import { deleteDB, openDB } from 'idb'
-import type { Credentials } from './credentials'
+import { CACHE_TTL_MS } from '../config'
+import { MAX_SESSIONS, loadTabSessions, type StoredSession } from './credentials'
 
 /**
- * "Stay signed in" for the installed app only.
+ * Stay signed in: the sessions this device joined, until it leaves them.
  *
- * Android kills a backgrounded PWA after a few minutes and relaunches it from
- * start_url, which starts a fresh browsing context: sessionStorage (where a tab
- * keeps its credentials) is gone and the user lands back in the lobby. When the
- * app runs installed (display-mode standalone), the credentials are also kept
- * here: AES-GCM encrypted under a random, non-extractable device key, in their
- * own IndexedDB database, for 24 h after the app was last used. Log out, End &
- * Wipe and "Erase all local data" delete the whole database. A browser tab never
- * writes here, except at the moment the user installs the app from it: the new app
- * window starts empty, so the open sessions are handed to it (`installing`).
+ * sessionStorage (credentials.ts) only survives a refresh of one tab. Closing the tab, a
+ * browser or phone restart, Android killing the app, or simply coming back the next day
+ * starts with an empty one. So the codes are also kept here: AES-GCM encrypted under a
+ * random, non-extractable device key, in their own IndexedDB database, until 30 days after
+ * the session was last open. Leave, End for me, End & Wipe and being removed forget that
+ * session; "Erase all local data" deletes the whole database.
  */
 
 const DB = 'connect-resume'
 const STORE = 'kv'
 const SLOT = 'device'
-export const RESUME_TTL_MS = 24 * 60 * 60 * 1000
+/** Says synchronously, before the first paint, that there is something to restore. Holds no codes. */
+const HINT = 'cb.resume'
+
+const setHint = (on: boolean): void => {
+  try {
+    if (on) localStorage.setItem(HINT, '1')
+    else localStorage.removeItem(HINT)
+  } catch {
+    /* storage disabled */
+  }
+}
+
+export function hasRemembered(): boolean {
+  try {
+    return localStorage.getItem(HINT) === '1'
+  } catch {
+    return false
+  }
+}
 
 interface Rec {
   key: CryptoKey
   iv: Uint8Array<ArrayBuffer>
   ct: ArrayBuffer
   at: number
-}
-
-export function isInstalledApp(): boolean {
-  try {
-    if ((navigator as Navigator & { standalone?: boolean }).standalone === true) return true
-    return ['standalone', 'fullscreen', 'minimal-ui', 'window-controls-overlay'].some((m) => matchMedia(`(display-mode: ${m})`).matches)
-  } catch {
-    return false
-  }
 }
 
 const open = () =>
@@ -43,7 +50,7 @@ const open = () =>
     },
   })
 
-async function readList(): Promise<{ key: CryptoKey | null; list: Credentials[]; at: number }> {
+async function readList(): Promise<{ key: CryptoKey | null; list: StoredSession[]; at: number }> {
   const db = await open()
   let rec: Rec | undefined
   try {
@@ -57,12 +64,12 @@ async function readList(): Promise<{ key: CryptoKey | null; list: Credentials[];
   // older builds stored one { room, key }; now a list of open sessions
   const raw = Array.isArray(v) ? v : [v]
   const list = raw.filter(
-    (c): c is Credentials => !!c && typeof (c as Credentials).room === 'string' && typeof (c as Credentials).key === 'string',
+    (c): c is StoredSession => !!c && typeof (c as StoredSession).room === 'string' && typeof (c as StoredSession).key === 'string',
   )
-  return { key: rec.key, list: list.map((c) => ({ room: c.room, key: c.key, viaLink: c.viaLink === true })), at: rec.at }
+  return { key: rec.key, list: list.map((c) => ({ room: c.room, key: c.key, viaLink: c.viaLink === true, ...(typeof c.label === 'string' && c.label ? { label: c.label.slice(0, 32) } : {}) })), at: rec.at }
 }
 
-async function writeList(key: CryptoKey | null, list: Credentials[]): Promise<void> {
+async function writeList(key: CryptoKey | null, list: StoredSession[]): Promise<void> {
   if (!list.length) return forgetDevice()
   const db = await open()
   try {
@@ -70,6 +77,7 @@ async function writeList(key: CryptoKey | null, list: Credentials[]): Promise<vo
     const iv = crypto.getRandomValues(new Uint8Array(12))
     const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(JSON.stringify(list)))
     await db.put(STORE, { key: k, iv, ct, at: Date.now() } satisfies Rec, SLOT)
+    setHint(true)
   } finally {
     db.close()
   }
@@ -83,33 +91,56 @@ const serial = <T>(fn: () => Promise<T>): Promise<T> => {
   return p
 }
 
-/** Encrypts and stores this open session (installed app only); refreshes the 24 h window. */
-export function rememberDevice(c: Credentials, installing = false): Promise<void> {
-  if (!installing && !isInstalledApp()) return Promise.resolve()
+/** The stored record itself is damaged (as opposed to storage being busy for a moment). */
+const isDamaged = (e: unknown): boolean => e instanceof SyntaxError || (e instanceof DOMException && e.name === 'OperationError')
+
+/** Keeps this open session (with its local name) for the next visit; restarts its 30 days. */
+export function rememberDevice(c: StoredSession): Promise<void> {
   return serial(async () => {
     try {
-      const cur = await readList().catch(() => ({ key: null, list: [] as Credentials[], at: 0 }))
-      const list = [...cur.list.filter((x) => x.room !== c.room), { room: c.room, key: c.key, viaLink: c.viaLink }].slice(-4)
-      await writeList(cur.key, list)
+      const cur = await readList().catch((e: unknown) => {
+        // never replace a good record because one read failed
+        if (!isDamaged(e)) throw e
+        return { key: null, list: [] as StoredSession[], at: 0 }
+      })
+      const tab = loadTabSessions()
+      const label = tab.list.find((x) => x.room === c.room)?.label ?? c.label ?? cur.list.find((x) => x.room === c.room)?.label
+      const entry: StoredSession = { room: c.room, key: c.key, viaLink: c.viaLink, ...(label ? { label } : {}) }
+      // the session on screen goes last: it is the one shown first next time
+      const known = cur.list.some((x) => x.room === c.room)
+      const list =
+        tab.active === c.room
+          ? [...cur.list.filter((x) => x.room !== c.room), entry]
+          : known
+            ? cur.list.map((x) => (x.room === c.room ? entry : x))
+            : [...cur.list.slice(-(MAX_SESSIONS - 1)), entry]
+      await writeList(cur.key, list.slice(-MAX_SESSIONS))
     } catch {
-      /* storage unavailable: the app just falls back to the lobby after a relaunch */
+      /* storage unavailable (private window): this tab still has them in sessionStorage */
     }
   })
 }
 
-/** Sessions to resume after a relaunch of the installed app (empty when none or expired). */
-export async function recallDevice(): Promise<Credentials[]> {
-  if (!isInstalledApp()) return []
-  try {
-    const { list, at } = await serial(readList)
-    if (list.length && Date.now() - at > RESUME_TTL_MS) {
-      await forgetDevice()
-      return []
+/** Sessions to reopen, the last used one at the end (empty when none, or not opened for 30 days). */
+export async function recallDevice(): Promise<StoredSession[]> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { list, at } = await serial(readList)
+      if (list.length && Date.now() - at > CACHE_TTL_MS) {
+        await forgetDevice()
+        return []
+      }
+      setHint(list.length > 0)
+      return list
+    } catch (e) {
+      if (isDamaged(e)) {
+        await forgetDevice()
+        return []
+      }
+      // a phone that just woke the app can refuse storage for a moment: that must not sign anyone out
+      if (attempt >= 2) return []
+      await new Promise((r) => setTimeout(r, 400))
     }
-    return list
-  } catch {
-    await forgetDevice()
-    return []
   }
 }
 
@@ -125,10 +156,13 @@ export async function forgetDevice(room?: string): Promise<void> {
         if (!cur.list.length) return
         await writeList(cur.key, cur.list.filter((x) => x.room !== room))
       } catch {
+        // leaving must really forget: if one entry can't be removed, all go
+        setHint(false)
         await deleteDB(DB).catch(() => undefined)
       }
     })
   }
+  setHint(false)
   try {
     await deleteDB(DB)
   } catch {
